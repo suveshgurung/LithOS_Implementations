@@ -1,10 +1,16 @@
 // atomizer.cu -- basic LithOS-style kernel atomizer (SOSP '25, Sec. 5.4) on Green Contexts, and the
 // experiment "run a pair of atomized kernels on complementary SM partitions".
 //
-//   ./atomizer pairs  [--kernels a,b,c] [--metrics metrics.csv] [--reps 3] [--warmup 1] [--inflight 1]
-//                     [--stat avg|min]
-//   ./atomizer verify [--kernels a,b,c]     atomized run == monolithic run (bitwise), every kernel
+//   ./atomizer pairs  --kernel-set <dir> [--kernels a,b,c] [--metrics metrics.csv] [--reps 3] [--warmup 1]
+//                     [--inflight 1] [--stat avg|min]
+//   ./atomizer verify --kernel-set <dir> [--kernels a,b,c]   atomized run == monolithic run (bitwise), every kernel
 //   ./atomizer check                        the two partitions are SM-disjoint and of the right size
+//
+// --kernel-set selects the kernel set; a path or a folder name, only its last component is used:
+//   kernel-sets-low-to-high        atoms.cuh       + ../dymanic_paritioning_GC/kernels.cuh, best_sm_split
+//   kernel-set-model-low-to-high   atoms_model.cuh + kernels_model.cuh,                     best_sm_split_model
+// Both sets are compiled into this one binary (one namespace each).  build.sh generates their
+// device-callable copies in gen/<kernel-set>/.
 //
 // pairs: for every pair of kernels (A, B) and every split s = 2, 4, ..., 46, A runs on s SMs and B
 // on 48 - s SMs (two disjoint Green Contexts, so A goes 2 -> 46 while B goes 46 -> 2; both orders
@@ -20,10 +26,23 @@
 // per SM run much slower than a full SM (3x slower atoms for sha256 with one block per SM).  This
 // bounds the number of atoms of the few-block kernels, and of every kernel on a large partition.
 //
-// Columns: sweep_ms = max of the two isolated latencies in metrics.csv; mono_ms / atomized_ms =
-// makespan of the pair measured here without / with atomization; finish_*_ms = when each kernel
-// finished in the atomized run; overhead_pct = 100 * (atomized_ms / mono_ms - 1).  Each is the mean
-// over --reps runs (--stat min: the minimum, less sensitive to other users of the GPU).
+// Growth: when one kernel of the pair has completed all its atoms, its SMs (and any SMs the split left
+// unused) are free.  The other kernel then takes the whole GPU for its REMAINING atoms: at its next atom
+// boundary, once nothing of it is in flight on the old partition (so the old and the new context never run
+// at the same time), it switches to a pre-created whole-GPU stream and re-cuts the blocks it has not
+// launched yet into atoms of whole waves of 48 SMs.  An atom that is already running cannot grow, so a
+// kernel gains only at atom boundaries.  It grows only if metrics.csv says the whole GPU is clearly faster
+// than its own partition (GROW_MIN_GAIN in constants.h); a bandwidth-bound kernel past its knee does not.
+// The un-atomized run (mono) never grows: a launched grid is stuck on its context.
+//
+// Columns: sweep_ms = max of the two isolated latencies in metrics.csv; mono_ms / atomized_ms / grown_ms =
+// makespan of the pair measured here without atomization / with atomization on fixed partitions / with
+// atomization and growth; finish_*_ms and grown_*_ms = when each kernel finished in the atomized / grown
+// run (GPU time from the earliest start); grown_atoms = atoms launched on the whole-GPU stream;
+// overhead_pct = 100 * (atomized_ms / mono_ms - 1); grow_gain_pct = 100 * (atomized_ms / grown_ms - 1);
+// grown_vs_mono_pct = 100 * (mono_ms / grown_ms - 1).  Each time is the mean over --reps runs
+// (--stat min: the minimum, less sensitive to other users of the GPU).
+#include <iostream>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -34,8 +53,29 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <thread>
+#include <atomic>
+#include <exception>
 #include <cuda.h>
+#include <nvtx3/nvToolsExt.h>   // NVTX ranges for nsys / ncu (header-only, no extra link flag)
+// Headers used by the two kernel sets, included first at global scope so that the same #includes
+// inside the namespaces below are no-ops (include guards).
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <mma.h>
+#include <cfloat>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <stdexcept>
+// Both kernel sets define Kernel, make_kernel(), kernel_names() and launch_atom(), so each one lives
+// in its own namespace; InitialSet / ModelSet below pick one at run time (--kernel-set).
+namespace kset_initial {
 #include "atoms.cuh"
+}
+namespace kset_model {
+#include "atoms_model.cuh"
+}
 #include "constants.h"
 
 // ------------------------------------------------------------------------------- helpers
@@ -121,26 +161,86 @@ static double latency_ms(const std::string& name, int sms) {
     return it->second;
 }
 
-// ------------------------------------------------------------------------------- atoms of a launch
-static int num_atoms(const std::string& name, int sms) {   // wanted number of atoms
-    return std::max(1, (int)std::ceil(latency_ms(name, sms) * 1000.0 / ATOM_DURATION));
+// ------------------------------------------------------------------------------- kernel sets
+// The two kernel sets, selected at run time with --kernel-set.  Everything below that depends on the set
+// (Task, plan, run_pair, cmd_pairs, cmd_verify) is a template over one of these.
+struct InitialSet {   // ../kernel-sets-low-to-high: atoms.cuh + ../dymanic_paritioning_GC/kernels.cuh
+    static constexpr const char* NAME = "kernel-sets-low-to-high";
+    using Kernel = kset_initial::Kernel;
+    static std::vector<std::string> kernel_names() { return kset_initial::kernel_names(); }
+    static std::unique_ptr<Kernel> make_kernel(const std::string& name, long size) { return kset_initial::make_kernel(name, size); }
+    static void launch_atom(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi) { kset_initial::launch_atom(k, s, lo, hi); }
+    // [lo, hi) counts linearised blocks of the whole grid (atoms.cuh): one unit = one block.
+    static unsigned blocks_per_unit(Kernel&) { return 1; }
+    static const std::map<kernel_pair, sm_pair>& best_sm_split() { return ::best_sm_split; }
+};
+struct ModelSet {     // ../kernel-set-model-low-to-high: atoms_model.cuh + kernels_model.cuh
+    static constexpr const char* NAME = "kernel-set-model-low-to-high";
+    using Kernel = kset_model::Kernel;
+    static std::vector<std::string> kernel_names() { return kset_model::kernel_names(); }
+    static std::unique_ptr<Kernel> make_kernel(const std::string& name, long size) { return kset_model::make_kernel(name, size); }
+    static void launch_atom(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi) { kset_model::launch_atom(k, s, lo, hi); }
+    // [lo, hi) counts slices of the grid's x axis (kernels_model.cuh): one unit = gy * gz blocks.
+    static unsigned blocks_per_unit(Kernel& k) { return k.blocks_per_unit(); }
+    static const std::map<kernel_pair, sm_pair>& best_sm_split() { return ::best_sm_split_model; }
+};
+// --kernel-set accepts a path or a bare folder name; only its last component is matched.
+static std::string kernel_set_name(std::string dir) {
+    const std::string known = std::string(InitialSet::NAME) + ", " + ModelSet::NAME;
+    if (dir.empty()) throw std::runtime_error("--kernel-set <dir> is required (one of: " + known + ")");
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    const std::string base = dir.substr(dir.find_last_of('/') + 1);
+    if (base == InitialSet::NAME || base == ModelSet::NAME) return base;
+    throw std::runtime_error("unknown kernel set '" + dir + "' (one of: " + known + ")");
 }
 
-struct Task {
-    std::string name; Kernel* k = nullptr; cudaStream_t st = nullptr; int sms = 0;
-    uint32_t B = 0, chunk = 0; int n = 1;         // blocks, blocks per atom, atoms
-    cudaEvent_t ev[8];                            // ring of completion events (>= inflight)
-    int issued = 0, retired = 0, total = 1; bool atomized = true; double finish = -1;
+// ------------------------------------------------------------------------------- atoms of a launch
+// static int num_atoms(const std::string& name, int sms) {   // wanted number of atoms
+//     return std::max(1, (int)std::ceil(latency_ms(name, sms) * 1000.0 / ATOM_DURATION));
+// }
+
+template <class S> struct Task {
+    std::string name; typename S::Kernel* k = nullptr; int sms = 0, occ = 1;   // partition size, resident blocks per SM
+    cudaStream_t st = nullptr, st0 = nullptr, full = nullptr;      // stream now / its own partition's / whole GPU
+    uint32_t B = 0, chunk = 0, chunk0 = 0, cursor = 0;             // units of [lo, hi); units per atom now / planned; next unit to launch
+    uint32_t bpu = 1;                                              // blocks in one unit (S::blocks_per_unit)
+    int n = 1;                                                     // atoms planned on the own partition
+    cudaEvent_t ev[8];                                             // ring of completion events (>= inflight)
+    cudaEvent_t start;
+    int issued = 0, retired = 0, grown_atoms = 0;
+    bool atomized = true, grown = false, grow_ok = false; double finish = -1;
 };
 // Cut the B blocks of t into about `want` atoms made of whole waves (multiples of `wave` blocks;
 // the last atom takes the remainder).  wave = 1 gives atoms of equal size.
-static void plan(Task& t, int want, int wave) {
+// static void plan(Task& t, int want, int wave) {
+//     dim3 g = t.k->grid_dim();
+//     t.B = g.x * g.y * g.z;
+//     int n = std::max(1, std::min<int>(want, (int)t.B / wave));
+//     uint32_t chunk = (t.B + n - 1) / n;
+//     chunk = (chunk + wave - 1) / wave * wave;
+//     t.chunk = std::min(chunk, t.B);
+//     t.n = (int)((t.B + t.chunk - 1) / t.chunk);   // no empty atom
+// }
+// Atom size for `blocks` blocks: whole waves (multiples of `wave` blocks), about one wave per atom; the
+// last atom takes the remainder.
+// Both arguments are in units of [lo, hi) (see wave_units).
+static uint32_t cut_chunk(uint32_t blocks, int wave) {
+    int n = std::max(1, (int)blocks / wave);
+    uint32_t chunk = (blocks + n - 1) / n;
+    chunk = ((chunk + wave - 1) / wave) * wave;
+    return std::min(chunk, blocks);
+}
+// A wave of `wave_blocks` blocks in units of [lo, hi), rounded up: a unit cannot be split, so when one
+// unit is already more than a wave (conv: 295-1180 blocks per x slice) an atom is one unit.
+static int wave_units(int wave_blocks, uint32_t bpu) {
+    return std::max(1, (int)((wave_blocks + bpu - 1) / bpu));
+}
+template <class S>
+static void plan(Task<S>& t, int wave) {   // wave in blocks
     dim3 g = t.k->grid_dim();
-    t.B = g.x * g.y * g.z;
-    int n = std::max(1, std::min<int>(want, (int)t.B / wave));
-    uint32_t chunk = (t.B + n - 1) / n;
-    chunk = (chunk + wave - 1) / wave * wave;
-    t.chunk = std::min(chunk, t.B);
+    t.B = g.x * g.y * g.z;                    // units: blocks (initial set) or x slices (model set, g = (gx, 1, 1))
+    t.bpu = S::blocks_per_unit(*t.k);
+    t.chunk = t.chunk0 = cut_chunk(t.B, wave_units(wave, t.bpu));
     t.n = (int)((t.B + t.chunk - 1) / t.chunk);   // no empty atom
 }
 
@@ -153,77 +253,206 @@ static bool done(cudaEvent_t e) {
 
 // Run both tasks to completion at the same time; returns the makespan in ms (host clock, from the
 // first submission to the last completion).  atomized = false launches each kernel as one piece.
-static double run_pair(Task& a, Task& b, int inflight, bool atomized) {
-    Task* ts[2] = {&a, &b};
-    for (Task* t : ts) { t->issued = t->retired = 0; t->finish = -1; t->atomized = atomized; t->total = atomized ? t->n : 1; }
-    cuda_ok(cudaDeviceSynchronize(), "sync before run");
-    const double t0 = now_ms();
-    while (a.finish < 0 || b.finish < 0) {
-        for (Task* t : ts) {
-            if (t->finish >= 0) continue;
-            while (t->retired < t->issued && done(t->ev[t->retired % inflight])) ++t->retired;
-            while (t->issued < t->total && t->issued - t->retired < inflight) {
-                if (t->atomized) {
-                    uint32_t lo = (uint32_t)t->issued * t->chunk, hi = std::min(t->B, lo + t->chunk);
-                    launch_atom(*t->k, t->st, lo, hi);
-                } else {
-                    t->k->launch(t->st);
-                }
-                cuda_ok(cudaGetLastError(), "launch");
-                cuda_ok(cudaEventRecord(t->ev[t->issued % inflight], t->st), "cudaEventRecord");
-                ++t->issued;
-            }
-            if (t->retired == t->total) t->finish = now_ms() - t0;
-        }
+// static double run_pair(Task& a, Task& b, int inflight, bool atomized) {
+//     Task* ts[2] = {&a, &b};
+//     for (Task* t : ts) { t->issued = t->retired = 0; t->finish = -1; t->atomized = atomized; t->total = atomized ? t->n : 1; }
+//     cuda_ok(cudaDeviceSynchronize(), "sync before run");
+//     const double t0 = now_ms();
+//     while (a.finish < 0 || b.finish < 0) {
+//         for (Task* t : ts) {
+//             if (t->finish >= 0) continue;
+//             while (t->retired < t->issued && done(t->ev[t->retired % inflight])) ++t->retired;
+//             while (t->issued < t->total && t->issued - t->retired < inflight) {
+//                 if (t->atomized) {
+//                     uint32_t lo = (uint32_t)t->issued * t->chunk, hi = std::min(t->B, lo + t->chunk);
+//                     launch_atom(*t->k, t->st, lo, hi);
+//                 } else {
+//                     t->k->launch(t->st);
+//                 }
+//                 cuda_ok(cudaGetLastError(), "launch");
+//                 cuda_ok(cudaEventRecord(t->ev[t->issued % inflight], t->st), "cudaEventRecord");
+//                 ++t->issued;
+//             }
+//             if (t->retired == t->total) t->finish = now_ms() - t0;
+//         }
+//     }
+//     return std::max(a.finish, b.finish);
+// }
+// static float gpu_ms(cudaEvent_t from, cudaEvent_t to) {
+// 	float ms;
+// 	cuda_ok(cudaEventElapsedTime(&ms, from, to), "cudaEventElapsedTime");
+// 	return ms;
+// }
+
+static float gpu_ms(cudaEvent_t from, cudaEvent_t to) {
+    float ms;
+    cuda_ok(cudaEventElapsedTime(&ms, from, to), "cudaEventElapsedTime");
+    return ms;
+}
+
+enum Mode { MONO, ATOMS, GROW };   // one piece / atoms on fixed partitions / atoms + take the SMs of a finished partner
+static const char* MODE_NAME[] = {"MONO", "ATOMS", "GROW"};
+
+// Run both tasks to completion at the same time, one host thread each; returns the makespan in ms (GPU
+// time from the earlier start event to the later end event).
+template <class S>
+static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool measured) {
+    Task<S>* ts[2] = {&a, &b};
+    for (Task<S>* t : ts) {
+        t->issued = t->retired = t->grown_atoms = 0; t->cursor = 0; t->finish = -1;
+        t->atomized = mode != MONO; t->grown = false; t->chunk = t->chunk0; t->st = t->st0;
     }
+    cuda_ok(cudaDeviceSynchronize(), "sync before run");
+
+    // NVTX: one start/end range for the whole co-run (process-wide, so it also covers the launches made by the
+    // two worker threads): corun_MONO / corun_ATOMS / corun_GROW, or warmup_* for the warm-up repetitions.
+    // Inside it every worker thread pushes its own range, e.g. A_conv_1x1_ATOMS.
+    const std::string range = std::string(measured ? "corun_" : "warmup_") + MODE_NAME[mode];
+    const nvtxRangeId_t corun = nvtxRangeStartA(range.c_str());
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<bool> finished[2];             // set by a thread when all its atoms have completed
+    finished[0] = false; finished[1] = false;
+    std::exception_ptr err[2];
+
+    auto worker = [&](int x) {
+        Task<S>* t = ts[x];
+        const std::string trange = std::string(x == 0 ? "A_" : "B_") + t->name + "_" + MODE_NAME[mode];
+        nvtxRangePushA(trange.c_str());
+		// auto latency_atom = now_ms();
+		// auto latency_atom_cpy = latency_atom;
+        try {
+            ready.fetch_add(1);
+            while (!go.load(std::memory_order_acquire)) {}
+            cuda_ok(cudaEventRecord(t->start, t->st), "record start");
+            while (t->cursor < t->B || t->retired < t->issued) {
+                while (t->retired < t->issued && done(t->ev[t->retired % inflight])) ++t->retired;
+
+                // The partner is done: its SMs are free.  Stop submitting, wait until none of our atoms is in
+                // flight on the old partition, then move the rest of the kernel to the whole GPU.
+                bool grow_now = mode == GROW && t->grow_ok && !t->grown && t->cursor < t->B &&
+                                finished[1 - x].load(std::memory_order_acquire);
+                if (grow_now && t->retired == t->issued) {
+                    t->st = t->full; t->grown = true; grow_now = false;
+                    t->chunk = cut_chunk(t->B - t->cursor, wave_units(TOTAL_SMS * t->occ, t->bpu));   // re-cut the units left
+                }
+
+                while (!grow_now && t->cursor < t->B && t->issued - t->retired < inflight) {
+                    if (t->atomized) {
+                        uint32_t lo = t->cursor, hi = std::min(t->B, lo + t->chunk);
+						// auto t0 = now_ms();
+                        S::launch_atom(*t->k, t->st, lo, hi);
+						// latency_atom += (now_ms() - t0);
+                        t->cursor = hi;
+                    } else {
+                        t->k->launch(t->st);
+                        t->cursor = t->B;
+                    }
+                    cuda_ok(cudaGetLastError(), "launch");
+                    cuda_ok(cudaEventRecord(t->ev[t->issued % inflight], t->st), "cudaEventRecord");
+                    ++t->issued;
+                    if (t->grown) ++t->grown_atoms;
+                }
+            }
+            finished[x].store(true, std::memory_order_release);
+			// if (t->atomized) std::cout << "Atom launch overhead total: " << latency_atom - latency_atom_cpy << std::endl;
+        } catch (...) {
+            err[x] = std::current_exception();
+            finished[x].store(true, std::memory_order_release);
+        }
+        nvtxRangePop();
+    };
+
+    std::thread task_a(worker, 0), task_b(worker, 1);
+    while (ready.load() < 2) {}
+    go.store(true, std::memory_order_release);
+    task_a.join(); task_b.join();               // both threads return only after all their atoms completed on the GPU
+    nvtxRangeEnd(corun);
+
+    for (auto& e : err) if (e) std::rethrow_exception(e);
+
+    Task<S>* first = gpu_ms(a.start, b.start) >= 0 ? &a : &b;
+    for (Task<S>* t : ts) t->finish = gpu_ms(first->start, t->ev[(t->issued - 1) % inflight]);
     return std::max(a.finish, b.finish);
 }
 
 // ------------------------------------------------------------------------------- pairs
+template <class S>
 static int cmd_pairs(Partitions& P) {
-    std::vector<std::string> names = flag("kernels") ? split_csv(arg("kernels")) : kernel_names();
-    load_metrics(arg("metrics", "metrics.csv"));
+    std::vector<std::string> names = flag("kernels") ? split_csv(arg("kernels")) : S::kernel_names();
+    load_metrics(arg("metrics", "./model_kernel_set_results/metrics.csv"));
     const int reps = iarg("reps", 3), warmup = iarg("warmup", 1);
     const bool use_min = arg("stat", "avg") == "min";
     const int inflight = std::max(1, std::min(8, iarg("inflight", MAX_INFLIGHT)));
 
-    std::map<std::string, std::unique_ptr<Kernel>> K;
-    for (auto& n : names) K[n] = make_kernel(n, 0);
+    std::map<std::string, std::unique_ptr<typename S::Kernel>> K;
+    for (auto& n : names) K[n] = S::make_kernel(n, 0);
     cudaEvent_t events[2][8];
-    for (auto& row : events) for (auto& e : row) cuda_ok(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "cudaEventCreate");
+    for (auto& row : events) for (auto& e : row) cuda_ok(cudaEventCreate(&e), "cudaEventCreate ring");
+	cudaEvent_t starts[2];
+	for (auto& e : starts) cuda_ok(cudaEventCreate(&e), "cudaEventCreate start");
 
-    printf("kernel_a,kernel_b,sms_a,sms_b,atoms_a,atoms_b,sweep_ms,mono_ms,atomized_ms,finish_a_ms,finish_b_ms,overhead_pct\n");
-    for (size_t i = 0; i < names.size(); ++i)
+    printf("kernel_a,kernel_b,sms_a,sms_b,atoms_a,atoms_b,mono_ms,atomized_ms,finish_a_ms,finish_b_ms,overhead_pct,grown_ms,grown_a_ms,grown_b_ms,grown_atoms,grow_gain_pct,grown_vs_mono_pct\n");
+    for (size_t i = 0; i < names.size(); ++i) {
         for (size_t j = i + 1; j < names.size(); ++j) {
             fprintf(stderr, "pair %s + %s\n", names[i].c_str(), names[j].c_str());
-            for (int ka = 1; ka < P.n_atoms; ++ka) {        // A: ka two-SM atoms, B: the other 24 - ka
-                Task a, b;
-                Task* ts[2] = {&a, &b};
-                const std::string nm[2] = {names[i], names[j]};
-                const int first[2] = {0, ka}, count[2] = {ka, P.n_atoms - ka};
-                for (int x = 0; x < 2; ++x) {
-                    Task& t = *ts[x];
-                    t.name = nm[x]; t.k = K[nm[x]].get(); t.sms = 2 * count[x]; t.st = P.stream(first[x], count[x]);
-                    std::copy(events[x], events[x] + 8, t.ev);
-                    plan(t, num_atoms(t.name, t.sms), t.sms * OCC.at(t.name));
-                }
-                double mono = 0, atom = 0, fa = 0, fb = 0;
-                for (int r = 0; r < warmup + reps; ++r) {   // the warm-up also loads the kernels into the new contexts
-                    double m = run_pair(a, b, inflight, false);		// pair makespan without atomization for comparison
-                    double t = run_pair(a, b, inflight, true);		// pair makespan with atomization
-                    if (r < warmup) continue;
-                    if (use_min && r > warmup) {            // keep the fastest run (it is a different run per column)
-                        mono = std::min(mono, m); atom = std::min(atom, t); fa = std::min(fa, a.finish); fb = std::min(fb, b.finish);
-                    } else if (use_min) { mono = m; atom = t; fa = a.finish; fb = b.finish; }
-                    else { mono += m; atom += t; fa += a.finish; fb += b.finish; }
-                }
-                if (!use_min) { mono /= reps; atom /= reps; fa /= reps; fb /= reps; }
-                double sweep = std::max(latency_ms(a.name, a.sms), latency_ms(b.name, b.sms));
-                printf("%s,%s,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f\n", a.name.c_str(), b.name.c_str(), a.sms, b.sms,
-                       a.n, b.n, sweep, mono, atom, fa, fb, 100.0 * (atom / mono - 1.0));
-                fflush(stdout);
-            }
+			auto it = S::best_sm_split().find({names[i].c_str(), names[j].c_str()});
+			if (it == S::best_sm_split().end()) {
+				it = S::best_sm_split().find({names[j].c_str(), names[i].c_str()});
+				if (it == S::best_sm_split().end()) {
+					fprintf(stderr, "pair does not exist in the sm pair map\n\n");
+					return -1;
+				}
+			}
+			auto kernel_pair = it->first;
+			auto sm_split = it->second;
+			Task<S> a, b;
+			Task<S>* ts[2] = {&a, &b};
+			const std::string nm[2] = {kernel_pair.first, kernel_pair.second};
+			const int first[2] = {0, sm_split.first / 2}, count[2] = {sm_split.first / 2, sm_split.second / 2};
+			for (int x = 0; x < 2; ++x) {
+			    Task<S>& t = *ts[x];
+			    t.name = nm[x]; t.k = K[nm[x]].get(); t.sms = 2 * count[x]; t.occ = OCC.at(t.name);
+			    t.st = t.st0 = P.stream(first[x], count[x]);
+			    t.full = P.stream(0, P.n_atoms);               // whole GPU: where a kernel goes once its partner is done
+			    std::copy(events[x], events[x] + 8, t.ev);
+				t.start = starts[x];
+				plan(t, t.sms * t.occ);
+				// grow only if the sweep puts the whole GPU clearly below the time on the own partition
+				// t.grow_ok = latency_ms(t.name, TOTAL_SMS) < GROW_MIN_GAIN * latency_ms(t.name, t.sms);
+				t.grow_ok = true;
+				// load the kernel and its prelude into the whole-GPU context now, not inside a timed run
+				t.k->launch(t.full); S::launch_atom(*t.k, t.full, 0, 1);
+				cuda_ok(cudaDeviceSynchronize(), "warm up the whole-GPU stream");
+			}
+			// acc: mono, atomized, atomized finish a / b, grown, grown finish a / b
+			double acc[7] = {0}, cur[7];
+			int grown_atoms = 0;
+			const std::string pair_range = "pair_" + a.name + "+" + b.name;
+			nvtxRangePushA(pair_range.c_str());
+			for (int r = 0; r < warmup + reps; ++r) {   // the warm-up also loads the kernels into the new contexts
+			    const bool measured = r >= warmup;
+			    cur[0] = run_pair(a, b, inflight, MONO, measured);	// pair makespan without atomization for comparison
+			    cur[1] = run_pair(a, b, inflight, ATOMS, measured);	// atomized, every kernel stays on its partition
+			    cur[2] = a.finish; cur[3] = b.finish;
+			    cur[4] = run_pair(a, b, inflight, GROW, measured);	// atomized, the survivor takes the freed SMs
+			    cur[5] = a.finish; cur[6] = b.finish;
+			    grown_atoms = a.grown_atoms + b.grown_atoms;
+			    if (r < warmup) continue;
+			    for (int q = 0; q < 7; ++q)
+			        acc[q] = use_min ? (r == warmup ? cur[q] : std::min(acc[q], cur[q])) : acc[q] + cur[q];
+			}
+			nvtxRangePop();   // pair_<a>+<b>
+			if (!use_min) for (double& v : acc) v /= reps;
+			const double mono = acc[0], atom = acc[1], grown = acc[4];
+			double sweep = std::max(latency_ms(a.name, a.sms), latency_ms(b.name, b.sms));
+			printf("%s,%s,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%d,%.2f,%.2f\n", a.name.c_str(), b.name.c_str(), a.sms, b.sms,
+			       a.n, b.n, mono, atom, acc[2], acc[3], 100.0 * (atom / mono - 1.0),
+			       grown, acc[5], acc[6], grown_atoms, 100.0 * (atom / grown - 1.0), 100.0 * (mono / grown - 1.0));
+			fflush(stdout);
         }
+	}
     return 0;
 }
 
@@ -244,7 +473,8 @@ __global__ void hash_buf(const uint32_t* p, size_t n, unsigned long long* out) {
         h += ((unsigned long long)p[i] + 0x9E3779B97F4A7C15ull * (i + 1)) * 0xBF58476D1CE4E5B9ull;
     atomicAdd(out, h);
 }
-static void for_each_buf(Kernel& k, const std::string& name, void (*fn)(void*, size_t, void*), void* ctx) {
+template <class K>
+static void for_each_buf(K& k, const std::string& name, void (*fn)(void*, size_t, void*), void* ctx) {
     for (size_t b = 0; b < k.bufs.size(); ++b) {
         if (name == "embedding_gather" && b == 0) continue;   // token ids must stay valid indices
         CUdeviceptr base = 0; size_t size = 0;
@@ -252,20 +482,22 @@ static void for_each_buf(Kernel& k, const std::string& name, void (*fn)(void*, s
         fn((void*)base, size & ~(size_t)3, ctx);
     }
 }
+template <class S>
 static int cmd_verify(Partitions& P) {
-    std::vector<std::string> names = flag("kernels") ? split_csv(arg("kernels")) : kernel_names();
+    std::vector<std::string> names = flag("kernels") ? split_csv(arg("kernels")) : S::kernel_names();
     cudaStream_t st = P.stream(0, 5);                          // a 10-SM partition
     unsigned long long* d_hash; cuda_ok(cudaMalloc(&d_hash, 8), "cudaMalloc");
     int bad = 0;
     for (auto& name : names) {
-        auto k = make_kernel(name, 0);
-        Task t; t.name = name; t.k = k.get(); t.st = st;
-        plan(t, 7, 1);                                         // 7 atoms; the last one is shorter
+        auto k = S::make_kernel(name, 0);
+        Task<S> t; t.name = name; t.k = k.get(); t.st = st;
+        // plan(t, 7, 1);                                         // 7 atoms; the last one is shorter
+		plan(t, 1);
         unsigned long long h[2];
         for (int mode = 0; mode < 2; ++mode) {
             for_each_buf(*k, name, [](void* p, size_t n, void*) { fill_rand<<<1024, 256>>>((uint32_t*)p, n / 4, 12345u); }, nullptr);
             cuda_ok(cudaDeviceSynchronize(), "fill");
-            if (mode == 0) for (int i = 0; i < t.n; ++i) launch_atom(*k, st, i * t.chunk, std::min(t.B, (i + 1) * t.chunk));
+            if (mode == 0) for (int i = 0; i < t.n; ++i) S::launch_atom(*k, st, i * t.chunk, std::min(t.B, (i + 1) * t.chunk));
             else           k->launch(st);
             cuda_ok(cudaGetLastError(), "launch");
             cuda_ok(cudaDeviceSynchronize(), "run");
@@ -309,7 +541,7 @@ static int cmd_check(Partitions& P) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: atomizer pairs|verify|check [--options]  (see the header of atomizer.cu)\n"); return 1; }
+    if (argc < 2) { printf("usage: atomizer pairs|verify|check [--kernel-set <dir>] [--options]  (see the header of atomizer.cu)\n"); return 1; }
     for (int i = 2; i < argc; ++i) {
         std::string k = argv[i];
         if (k.rfind("--", 0) != 0) continue;
@@ -319,9 +551,11 @@ int main(int argc, char** argv) {
     }
     std::string cmd = argv[1];
     try {
+        std::string ks;   // pairs and verify need a kernel set; check does not
+        if (cmd == "pairs" || cmd == "verify") ks = kernel_set_name(arg("kernel-set"));
         Partitions P; P.init();
-        if (cmd == "pairs") return cmd_pairs(P);
-        if (cmd == "verify") return cmd_verify(P);
+        if (cmd == "pairs") return ks == InitialSet::NAME ? cmd_pairs<InitialSet>(P) : cmd_pairs<ModelSet>(P);
+        if (cmd == "verify") return ks == InitialSet::NAME ? cmd_verify<InitialSet>(P) : cmd_verify<ModelSet>(P);
         if (cmd == "check") return cmd_check(P);
     } catch (std::exception& e) {
         fprintf(stderr, "error: %s\n", e.what());

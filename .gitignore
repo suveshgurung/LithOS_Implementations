@@ -1,4 +1,6 @@
 atomizer
 gen/
 results/
+model_kernel_set_results/
 *.csv
+backups/
