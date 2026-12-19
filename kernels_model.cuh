@@ -10,16 +10,17 @@
 // driver.cu does and launches with the same template arguments, grid and block; `size` overrides
 // the main problem size (0 = the driver's default).
 //
-// Block range.  Every kernel takes one trailing argument (int low) and runs the blocks
-// bx = blockIdx.x + low; the upper end is not passed, it is high = low + gridDim.x.  The range applies
-// to the X AXIS OF THE GRID ONLY: blockIdx.y and blockIdx.z are the real ones.  A launch of the range
-// [low, high) is therefore a grid of (high - low, gy, gz) blocks, and an atom is a slab of x.  To keep the interface of kernels.cuh
-// (atomizer.cu reads the number of blocks from grid_dim()):
-//   grid_dim()         (gx, 1, 1): the extent of the atomizable axis, in the units of [low, high)
-//   full_grid()        the whole launch grid (gx, gy, gz)
-//   blocks_per_unit()  gy * gz: blocks in one unit of x (to turn a wave of blocks into units)
+// Block range.  Every kernel takes one trailing argument (int low) and runs the blocks of the FLATTENED
+// block index lin = blockIdx.x + low, up to high = low + gridDim.x (not passed).  The flattened index
+// numbers the kernel's logical grid (gx, gy, gz) x fastest, then y, then z, i.e. the order of a 3-D
+// launch; the kernels with a 2-D / 3-D logical grid (conv*, gemm*, transpose12) rebuild (x, y, z) from
+// lin with gx, gy computed from their problem size.  Every launch is therefore a 1-D grid of
+// (high - low) blocks, and an atom is any contiguous range of blocks.  For atomizer.cu:
+//   grid_dim()         (gx * gy * gz, 1, 1): the number of blocks, the units of [low, high)
+//   full_grid()        the logical grid (gx, gy, gz), as in driver.cu
+//   blocks_per_unit()  1: one unit of [low, high) is one block
 //   block_dim()        the block shape (several kernels have 2-D blocks); block_size() = x*y*z
-//   launch(s)          the whole kernel as one piece: full grid, low = 0 (so high = gridDim.x = gx)
+//   launch(s)          the whole kernel as one piece: 1-D grid of all blocks, low = 0
 //
 // To add a kernel: include its header in a namespace below (+ #undef its guard), write a small
 // struct deriving from Kernel, and add one line to kernel_info() and make_kernel().  Then add its
@@ -130,11 +131,11 @@ __global__ void km_fill_scores(float* p, size_t rows, int D, int masked_every, u
 struct Kernel {
     virtual ~Kernel() {}
     virtual void launch(cudaStream_t s) = 0;   // the whole kernel in one launch
-    virtual dim3 full_grid() = 0;              // the whole launch grid (gx, gy, gz)
+    virtual dim3 full_grid() = 0;              // the logical grid (gx, gy, gz), as in driver.cu
     virtual dim3 block_dim() = 0;
     virtual const void* symbol() = 0;          // the __global__ function (occupancy API)
-    dim3 grid_dim() { dim3 g = full_grid(); return dim3(g.x, 1, 1); }       // atomizable axis (x), see above
-    unsigned blocks_per_unit() { dim3 g = full_grid(); return g.y * g.z; }  // blocks in one unit of x
+    dim3 grid_dim() { dim3 g = full_grid(); return dim3(g.x * g.y * g.z, 1, 1); }  // all blocks, flattened (see above)
+    unsigned blocks_per_unit() { return 1; }                                        // a unit of [low, high) is one block
     int block_size() { dim3 b = block_dim(); return (int)(b.x * b.y * b.z); }
     std::vector<void*> bufs;
     std::vector<void*> fixed_bufs;             // bufs that must keep valid contents (index buffers): do not fill with random data
@@ -191,7 +192,7 @@ struct ConvK : Kernel {  // size = batch N (default 295)
     dim3 full_grid() override { return dim3(blocks_for((long)OH * OW, 32), COUT / 64, N); }
     dim3 block_dim() override { return dim3(8, 16); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid(), b = block_dim();
+        const dim3 g = grid_dim(), b = block_dim();   // 1-D: all blocks, flattened
         if (kind == CONV_PLAIN) {
             if (ks == 1) ks_conv::conv<1, 32, 64, 16, 4, 4><<<g, b, 0, s>>>(CIN, COUT, H, W, stride, pad, in, w, out, 0);
             else         ks_conv::conv<3, 32, 64, 16, 4, 4><<<g, b, 0, s>>>(CIN, COUT, H, W, stride, pad, in, w, out, 0);
@@ -221,7 +222,7 @@ struct PoolK : Kernel {  // resnet50/002: 3x3 max pool, stride 2, pad 1, 112x112
     dim3 full_grid() override { return dim3(blocks_for((long)N * C * OH * OW, 1024)); }
     dim3 block_dim() override { return dim3(1024); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_max_pool2d::max_pool2d<3, 1024><<<g, 1024, 0, s>>>(NC(), H, W, stride, pad, in, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_max_pool2d::max_pool2d<3, 1024>; }
@@ -235,7 +236,7 @@ struct TakeK : Kernel {  // llama2_7b/002: out[t][d] = table[ids[t]][d];  size =
     dim3 full_grid() override { return dim3(blocks_for((long)T * D, 1024)); }
     dim3 block_dim() override { return dim3(1024); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_take::take<1024><<<g, 1024, 0, s>>>(T, D, ids, table, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_take::take<1024>; }
@@ -246,7 +247,7 @@ struct AddK : Kernel {  // gpt2/017: out = a + b;  size = number of floats (defa
     dim3 full_grid() override { return dim3(blocks_for(n, 1024)); }
     dim3 block_dim() override { return dim3(1024); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_add::add<1024><<<g, 1024, 0, s>>>(n, a, b, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_add::add<1024>; }
@@ -257,7 +258,7 @@ struct GeluK : Kernel {  // yolos_tiny/015: exact GELU;  size = number of floats
     dim3 full_grid() override { return dim3(blocks_for(n, 1024)); }
     dim3 block_dim() override { return dim3(1024); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_gelu::gelu<1024><<<g, 1024, 0, s>>>(n, x, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_gelu::gelu<1024>; }
@@ -270,7 +271,7 @@ struct Transpose12K : Kernel {  // llama2_7b/009: [A][B][C][D] -> [A][C][B][D]; 
     dim3 full_grid() override { return dim3(blocks_for((long)B * D, 256), A * C); }
     dim3 block_dim() override { return dim3(256); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_transpose12::transpose12<256><<<g, 256, 0, s>>>(A, B, C, D, in, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_transpose12::transpose12<256>; }
@@ -284,7 +285,7 @@ struct MeanK : Kernel {  // efficientnet_b7/023: global average pool, one warp p
     dim3 full_grid() override { return dim3(blocks_for(NC(), 8)); }
     dim3 block_dim() override { return dim3(32, 8); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_mean::mean<8><<<g, block_dim(), 0, s>>>(NC(), HW, in, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_mean::mean<8>; }
@@ -298,7 +299,7 @@ struct LayerNormK : Kernel {  // gpt2/004: one block per row, eps 1e-5;  size = 
     dim3 full_grid() override { return dim3(ROWS); }
     dim3 block_dim() override { return dim3(256); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_layer_norm::layer_norm<256><<<g, 256, 0, s>>>(ROWS, D, 1e-5f, x, gamma, beta, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_layer_norm::layer_norm<256>; }
@@ -313,7 +314,7 @@ struct SoftmaxK : Kernel {  // gpt2/013: one block per row; every row valid;  si
     dim3 full_grid() override { return dim3(ROWS); }
     dim3 block_dim() override { return dim3(256); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_softmax::softmax<256><<<g, 256, 0, s>>>(ROWS, D, x, valid, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_softmax::softmax<256>; }
@@ -327,7 +328,7 @@ struct RowAnyK : Kernel {  // llama2_7b/012: out[r] = row r has a score != -inf,
     dim3 full_grid() override { return dim3(blocks_for(ROWS, 8)); }
     dim3 block_dim() override { return dim3(32, 8); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_row_any::row_any<8><<<g, block_dim(), 0, s>>>(ROWS, D, x, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_row_any::row_any<8>; }
@@ -343,7 +344,7 @@ struct GemmK : Kernel {  // C[MxN] = A[MxK] * B[KxN], FP32 on the CUDA cores;  s
     dim3 full_grid() override { return dim3(N / 128, M / 128); }
     dim3 block_dim() override { return dim3(16, 16); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_gemm::gemm<128, 128, 8, 8, 8><<<g, block_dim(), 0, s>>>(M, N, K, A, B, C, 0);
     }
     const void* symbol() override { return (const void*)&ks_gemm::gemm<128, 128, 8, 8, 8>; }
@@ -357,7 +358,7 @@ struct GemmTcK : Kernel {  // same on the tensor cores: A, B FP16, C FP32;  size
     dim3 full_grid() override { return dim3(N / 128, M / 128); }
     dim3 block_dim() override { return dim3(256); }
     void launch(cudaStream_t s) override {
-        const dim3 g = full_grid();
+        const dim3 g = grid_dim();
         ks_gemm_tc::gemm_tc<128, 128, 32, 2, 4><<<g, 256, 0, s>>>(M, N, K, A, B, C, 0);
     }
     const void* symbol() override { return (const void*)&ks_gemm_tc::gemm_tc<128, 128, 32, 2, 4>; }

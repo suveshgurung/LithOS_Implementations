@@ -2,11 +2,11 @@
 // ~/kernel_coscheduling/kernel-set-model-low-to-high/kernels.  Counterpart of atoms.cuh, built by
 // build_model_kernel_set.sh; it wraps kernels_model.cuh instead of kernels.cuh.
 //
-// An atom is a range [lo, hi) of the X axis of ONE launch of a kernel (see kernels_model.cuh: the
-// kernels of this set read bx = blockIdx.x + low and return when bx >= low + gridDim.x; blockIdx.y/.z are the
-// real ones).  An atom is therefore launched with the sub-grid (hi - lo, gy, gz): only the blocks of
-// the atom exist, there are no early-exit blocks.  Launching all atoms of a kernel (disjoint ranges
-// covering [0, gx)) executes every block exactly once.
+// An atom is a range [lo, hi) of the flattened block index of ONE launch of a kernel (see
+// kernels_model.cuh: the kernels of this set run block lin = blockIdx.x + low of their logical grid,
+// numbered x fastest, then y, then z).  An atom is launched as a 1-D grid of hi - lo blocks: only the
+// blocks of the atom exist, there are no early-exit blocks.  Launching all atoms of a kernel (disjoint
+// ranges covering [0, gx * gy * gz)) executes every block exactly once.
 //
 // As in atoms.cuh, the kernels are not launched directly: build.sh generates
 // gen/kernel-set-model-low-to-high/<kernel>.cuh (the header with every __global__ kernel turned into an inlined __device__
@@ -135,12 +135,11 @@ __global__ void atom_gemm_tc(int M, int N, int K, const __half* A, const __half*
     ka_gemm_tc::gemm_tc<128, 128, 32, 2, 4>(M, N, K, A, B, C, low);
 }
 
-// Launch atom [lo, hi) of kernel k on stream s: the units lo..hi-1 of the x axis of the grid (same
-// arguments as k.launch()).  [lo, hi) is in the units of k.grid_dim().x.
+// Launch atom [lo, hi) of kernel k on stream s: blocks lo..hi-1 of its flattened grid (same arguments
+// as k.launch()).  [lo, hi) is in blocks, the units of k.grid_dim().x.
 inline void launch_atom(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi) {
     if (hi <= lo) return;
-    dim3 g = k.full_grid();
-    g.x = hi - lo;                       // only the blocks of the atom; y and z are unchanged
+    const dim3 g(hi - lo);               // only the blocks of the atom, as a 1-D grid
     const dim3 b = k.block_dim();
     const int l = (int)lo;               // high is not passed: the kernels use low + gridDim.x = hi
     if (auto* p = dynamic_cast<ConvK*>(&k)) {

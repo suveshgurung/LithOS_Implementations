@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -180,7 +181,7 @@ struct ModelSet {     // ../kernel-set-model-low-to-high: atoms_model.cuh + kern
     static std::vector<std::string> kernel_names() { return kset_model::kernel_names(); }
     static std::unique_ptr<Kernel> make_kernel(const std::string& name, long size) { return kset_model::make_kernel(name, size); }
     static void launch_atom(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi) { kset_model::launch_atom(k, s, lo, hi); }
-    // [lo, hi) counts slices of the grid's x axis (kernels_model.cuh): one unit = gy * gz blocks.
+    // [lo, hi) counts blocks of the flattened grid (kernels_model.cuh): one unit = one block.
     static unsigned blocks_per_unit(Kernel& k) { return k.blocks_per_unit(); }
     static const std::map<kernel_pair, sm_pair>& best_sm_split() { return ::best_sm_split_model; }
 };
@@ -195,52 +196,47 @@ static std::string kernel_set_name(std::string dir) {
 }
 
 // ------------------------------------------------------------------------------- atoms of a launch
-// static int num_atoms(const std::string& name, int sms) {   // wanted number of atoms
-//     return std::max(1, (int)std::ceil(latency_ms(name, sms) * 1000.0 / ATOM_DURATION));
-// }
+// Wanted number of atoms (LithOS): the kernel's latency on its partition, from metrics.csv (the sweep),
+// divided by ATOM_DURATION (constants.h), so that each atom lasts about ATOM_DURATION.  `fraction` is the
+// part of the kernel still to run (1 at the start, less when the rest of a kernel is re-cut after growing).
+static int num_atoms(double latency_ms_on_sms, double fraction = 1.0) {
+    return std::max(1, (int)std::ceil(latency_ms_on_sms * fraction * 1000.0 / ATOM_DURATION));
+}
 
 template <class S> struct Task {
     std::string name; typename S::Kernel* k = nullptr; int sms = 0, occ = 1;   // partition size, resident blocks per SM
     cudaStream_t st = nullptr, st0 = nullptr, full = nullptr;      // stream now / its own partition's / whole GPU
     uint32_t B = 0, chunk = 0, chunk0 = 0, cursor = 0;             // units of [lo, hi); units per atom now / planned; next unit to launch
     uint32_t bpu = 1;                                              // blocks in one unit (S::blocks_per_unit)
+    double lat_full_ms = 0;                                        // latency on the whole GPU (metrics.csv), for the re-cut after growing
     int n = 1;                                                     // atoms planned on the own partition
     cudaEvent_t ev[8];                                             // ring of completion events (>= inflight)
     cudaEvent_t start;
     int issued = 0, retired = 0, grown_atoms = 0;
     bool atomized = true, grown = false, grow_ok = false; double finish = -1;
 };
-// Cut the B blocks of t into about `want` atoms made of whole waves (multiples of `wave` blocks;
-// the last atom takes the remainder).  wave = 1 gives atoms of equal size.
-// static void plan(Task& t, int want, int wave) {
-//     dim3 g = t.k->grid_dim();
-//     t.B = g.x * g.y * g.z;
-//     int n = std::max(1, std::min<int>(want, (int)t.B / wave));
-//     uint32_t chunk = (t.B + n - 1) / n;
-//     chunk = (chunk + wave - 1) / wave * wave;
-//     t.chunk = std::min(chunk, t.B);
-//     t.n = (int)((t.B + t.chunk - 1) / t.chunk);   // no empty atom
-// }
-// Atom size for `blocks` blocks: whole waves (multiples of `wave` blocks), about one wave per atom; the
-// last atom takes the remainder.
-// Both arguments are in units of [lo, hi) (see wave_units).
-static uint32_t cut_chunk(uint32_t blocks, int wave) {
-    int n = std::max(1, (int)blocks / wave);
-    uint32_t chunk = (blocks + n - 1) / n;
+// Atom size, in units of [lo, hi), for `units` units cut into about `want` atoms of whole waves (multiples
+// of `wave` units; the last atom takes the remainder).  An atom is never smaller than one wave: when `want`
+// would give shorter atoms, there are fewer, one-wave atoms (n <= units / wave).  wave = 1 and a large
+// `want` give one-unit atoms.
+static uint32_t cut_chunk(uint32_t units, int want, int wave) {
+    int n = std::max(1, std::min<int>(want, (int)(units / wave)));
+    uint32_t chunk = (units + n - 1) / n;
     chunk = ((chunk + wave - 1) / wave) * wave;
-    return std::min(chunk, blocks);
+    return std::min(chunk, units);
 }
 // A wave of `wave_blocks` blocks in units of [lo, hi), rounded up: a unit cannot be split, so when one
-// unit is already more than a wave (conv: 295-1180 blocks per x slice) an atom is one unit.
+// unit is already more than a wave, an atom is at least one unit.  Both kernel sets now count blocks (bpu = 1).
 static int wave_units(int wave_blocks, uint32_t bpu) {
     return std::max(1, (int)((wave_blocks + bpu - 1) / bpu));
 }
+// Cut the kernel of t into about `want` atoms of whole waves; `wave` is in blocks.
 template <class S>
-static void plan(Task<S>& t, int wave) {   // wave in blocks
+static void plan(Task<S>& t, int want, int wave) {
     dim3 g = t.k->grid_dim();
-    t.B = g.x * g.y * g.z;                    // units: blocks (initial set) or x slices (model set, g = (gx, 1, 1))
+    t.B = g.x * g.y * g.z;                    // units of [lo, hi): blocks of the flattened grid (both sets)
     t.bpu = S::blocks_per_unit(*t.k);
-    t.chunk = t.chunk0 = cut_chunk(t.B, wave_units(wave, t.bpu));
+    t.chunk = t.chunk0 = cut_chunk(t.B, want, wave_units(wave, t.bpu));
     t.n = (int)((t.B + t.chunk - 1) / t.chunk);   // no empty atom
 }
 
@@ -320,8 +316,6 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
         Task<S>* t = ts[x];
         const std::string trange = std::string(x == 0 ? "A_" : "B_") + t->name + "_" + MODE_NAME[mode];
         nvtxRangePushA(trange.c_str());
-		// auto latency_atom = now_ms();
-		// auto latency_atom_cpy = latency_atom;
         try {
             ready.fetch_add(1);
             while (!go.load(std::memory_order_acquire)) {}
@@ -335,15 +329,15 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
                                 finished[1 - x].load(std::memory_order_acquire);
                 if (grow_now && t->retired == t->issued) {
                     t->st = t->full; t->grown = true; grow_now = false;
-                    t->chunk = cut_chunk(t->B - t->cursor, wave_units(TOTAL_SMS * t->occ, t->bpu));   // re-cut the units left
+                    const uint32_t left = t->B - t->cursor;                          // re-cut the units left
+                    t->chunk = cut_chunk(left, num_atoms(t->lat_full_ms, (double)left / t->B),
+                                         wave_units(TOTAL_SMS * t->occ, t->bpu));
                 }
 
                 while (!grow_now && t->cursor < t->B && t->issued - t->retired < inflight) {
                     if (t->atomized) {
                         uint32_t lo = t->cursor, hi = std::min(t->B, lo + t->chunk);
-						// auto t0 = now_ms();
                         S::launch_atom(*t->k, t->st, lo, hi);
-						// latency_atom += (now_ms() - t0);
                         t->cursor = hi;
                     } else {
                         t->k->launch(t->st);
@@ -356,7 +350,6 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
                 }
             }
             finished[x].store(true, std::memory_order_release);
-			// if (t->atomized) std::cout << "Atom launch overhead total: " << latency_atom - latency_atom_cpy << std::endl;
         } catch (...) {
             err[x] = std::current_exception();
             finished[x].store(true, std::memory_order_release);
@@ -418,7 +411,8 @@ static int cmd_pairs(Partitions& P) {
 			    t.full = P.stream(0, P.n_atoms);               // whole GPU: where a kernel goes once its partner is done
 			    std::copy(events[x], events[x] + 8, t.ev);
 				t.start = starts[x];
-				plan(t, t.sms * t.occ);
+				t.lat_full_ms = latency_ms(t.name, TOTAL_SMS);
+				plan(t, num_atoms(latency_ms(t.name, t.sms)), t.sms * t.occ);   // atoms of ~ATOM_DURATION, >= one wave
 				// grow only if the sweep puts the whole GPU clearly below the time on the own partition
 				// t.grow_ok = latency_ms(t.name, TOTAL_SMS) < GROW_MIN_GAIN * latency_ms(t.name, t.sms);
 				t.grow_ok = true;
@@ -492,7 +486,7 @@ static int cmd_verify(Partitions& P) {
         auto k = S::make_kernel(name, 0);
         Task<S> t; t.name = name; t.k = k.get(); t.st = st;
         // plan(t, 7, 1);                                         // 7 atoms; the last one is shorter
-		plan(t, 1);
+		plan(t, INT_MAX, 1);                                     // smallest atoms: one unit each
         unsigned long long h[2];
         for (int mode = 0; mode < 2; ++mode) {
             for_each_buf(*k, name, [](void* p, size_t n, void*) { fill_rand<<<1024, 256>>>((uint32_t*)p, n / 4, 12345u); }, nullptr);
