@@ -5,6 +5,8 @@
 //                     [--inflight 1] [--stat avg|min]
 //   ./atomizer verify --kernel-set <dir> [--kernels a,b,c]   atomized run == monolithic run (bitwise), every kernel
 //   ./atomizer check                        the two partitions are SM-disjoint and of the right size
+//   ./atomizer overhead --kernel-set <dir> [--kernels a,b,c] [--metrics metrics.csv] [--reps 1] [--warmup 1]
+//                     atomization overhead of every kernel alone on the whole GPU: whole_ms vs atomization_ms
 //
 // --kernel-set selects the kernel set; a path or a folder name, only its last component is used:
 //   kernel-sets-low-to-high        atoms.cuh       + ../dymanic_paritioning_GC/kernels.cuh, best_sm_split
@@ -33,14 +35,22 @@
 // launched yet into atoms of whole waves of 48 SMs.  An atom that is already running cannot grow, so a
 // kernel gains only at atom boundaries.  It grows only if metrics.csv says the whole GPU is clearly faster
 // than its own partition (GROW_MIN_GAIN in constants.h); a bandwidth-bound kernel past its knee does not.
-// The un-atomized run (mono) never grows: a launched grid is stuck on its context.
+// The un-atomized GC run never grows: a launched grid is stuck on its context.
 //
-// Columns: sweep_ms = max of the two isolated latencies in metrics.csv; mono_ms / atomized_ms / grown_ms =
-// makespan of the pair measured here without atomization / with atomization on fixed partitions / with
-// atomization and growth; finish_*_ms and grown_*_ms = when each kernel finished in the atomized / grown
-// run (GPU time from the earliest start); grown_atoms = atoms launched on the whole-GPU stream;
-// overhead_pct = 100 * (atomized_ms / mono_ms - 1); grow_gain_pct = 100 * (atomized_ms / grown_ms - 1);
-// grown_vs_mono_pct = 100 * (mono_ms / grown_ms - 1).  Each time is the mean over --reps runs
+// Modes (macros below), each run for every (pair, split):
+//   SERIAL        both kernels, one piece each, one after the other on ONE ordinary stream (whole GPU, no GC)
+//   P_STREAMS     both kernels, one piece each, on two ordinary streams at once (whole GPU, no GC; the
+//                 hardware block scheduler shares the SMs)
+//   GC            one piece each on the two complementary Green Context partitions
+//   GC_ATOM       atomized, every kernel stays on its partition
+//   GC_ATOM_GROW  atomized, the survivor takes the freed SMs
+// SERIAL and P_STREAMS ignore the split; they are repeated on every row for comparison.
+//
+// Columns: serial_ms / p_streams_ms / gc_ms / gc_atom_ms / gc_atom_grow_ms = makespan of the pair in each
+// mode (GPU time from the earliest start event to the latest end event); finish_*_ms and grown_*_ms = when
+// each kernel finished in the GC_ATOM / GC_ATOM_GROW run; grown_atoms = atoms launched on the whole-GPU
+// stream; overhead_pct = 100 * (gc_atom_ms / gc_ms - 1); grow_gain_pct = 100 * (gc_atom_ms / gc_atom_grow_ms - 1);
+// grown_vs_gc_pct = 100 * (gc_ms / gc_atom_grow_ms - 1).  Each time is the mean over --reps runs
 // (--stat min: the minimum, less sensitive to other users of the GPU).
 #include <iostream>
 #include <algorithm>
@@ -78,6 +88,14 @@ namespace kset_model {
 #include "atoms_model.cuh"
 }
 #include "constants.h"
+
+// Run modes of a pair (see the header).
+#define SERIAL        0
+#define P_STREAMS     1
+#define GC            2
+#define GC_ATOM       3
+#define GC_ATOM_GROW  4
+#define N_MODES       5
 
 // ------------------------------------------------------------------------------- helpers
 static std::map<std::string, std::string> ARGS;
@@ -206,6 +224,7 @@ static int num_atoms(double latency_ms_on_sms, double fraction = 1.0) {
 template <class S> struct Task {
     std::string name; typename S::Kernel* k = nullptr; int sms = 0, occ = 1;   // partition size, resident blocks per SM
     cudaStream_t st = nullptr, st0 = nullptr, full = nullptr;      // stream now / its own partition's / whole GPU
+    cudaStream_t plain = nullptr;                                  // ordinary (non-GC) stream: SERIAL / P_STREAMS
     uint32_t B = 0, chunk = 0, chunk0 = 0, cursor = 0;             // units of [lo, hi); units per atom now / planned; next unit to launch
     uint32_t bpu = 1;                                              // blocks in one unit (S::blocks_per_unit)
     double lat_full_ms = 0;                                        // latency on the whole GPU (metrics.csv), for the re-cut after growing
@@ -247,47 +266,14 @@ static bool done(cudaEvent_t e) {
     return false;
 }
 
-// Run both tasks to completion at the same time; returns the makespan in ms (host clock, from the
-// first submission to the last completion).  atomized = false launches each kernel as one piece.
-// static double run_pair(Task& a, Task& b, int inflight, bool atomized) {
-//     Task* ts[2] = {&a, &b};
-//     for (Task* t : ts) { t->issued = t->retired = 0; t->finish = -1; t->atomized = atomized; t->total = atomized ? t->n : 1; }
-//     cuda_ok(cudaDeviceSynchronize(), "sync before run");
-//     const double t0 = now_ms();
-//     while (a.finish < 0 || b.finish < 0) {
-//         for (Task* t : ts) {
-//             if (t->finish >= 0) continue;
-//             while (t->retired < t->issued && done(t->ev[t->retired % inflight])) ++t->retired;
-//             while (t->issued < t->total && t->issued - t->retired < inflight) {
-//                 if (t->atomized) {
-//                     uint32_t lo = (uint32_t)t->issued * t->chunk, hi = std::min(t->B, lo + t->chunk);
-//                     launch_atom(*t->k, t->st, lo, hi);
-//                 } else {
-//                     t->k->launch(t->st);
-//                 }
-//                 cuda_ok(cudaGetLastError(), "launch");
-//                 cuda_ok(cudaEventRecord(t->ev[t->issued % inflight], t->st), "cudaEventRecord");
-//                 ++t->issued;
-//             }
-//             if (t->retired == t->total) t->finish = now_ms() - t0;
-//         }
-//     }
-//     return std::max(a.finish, b.finish);
-// }
-// static float gpu_ms(cudaEvent_t from, cudaEvent_t to) {
-// 	float ms;
-// 	cuda_ok(cudaEventElapsedTime(&ms, from, to), "cudaEventElapsedTime");
-// 	return ms;
-// }
-
 static float gpu_ms(cudaEvent_t from, cudaEvent_t to) {
     float ms;
     cuda_ok(cudaEventElapsedTime(&ms, from, to), "cudaEventElapsedTime");
     return ms;
 }
 
-enum Mode { MONO, ATOMS, GROW };   // one piece / atoms on fixed partitions / atoms + take the SMs of a finished partner
-static const char* MODE_NAME[] = {"MONO", "ATOMS", "GROW"};
+typedef int Mode;   // one of SERIAL, P_STREAMS, GC, GC_ATOM, GC_ATOM_GROW
+static const char* MODE_NAME[N_MODES] = {"SERIAL", "P_STREAMS", "GC", "GC_ATOM", "GC_ATOM_GROW"};
 
 // Run both tasks to completion at the same time, one host thread each; returns the makespan in ms (GPU
 // time from the earlier start event to the later end event).
@@ -296,13 +282,14 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
     Task<S>* ts[2] = {&a, &b};
     for (Task<S>* t : ts) {
         t->issued = t->retired = t->grown_atoms = 0; t->cursor = 0; t->finish = -1;
-        t->atomized = mode != MONO; t->grown = false; t->chunk = t->chunk0; t->st = t->st0;
+        t->atomized = mode == GC_ATOM || mode == GC_ATOM_GROW; t->grown = false; t->chunk = t->chunk0;
+        t->st = mode == SERIAL ? a.plain : mode == P_STREAMS ? t->plain : t->st0;   // SERIAL: both on a's stream
     }
     cuda_ok(cudaDeviceSynchronize(), "sync before run");
 
     // NVTX: one start/end range for the whole co-run (process-wide, so it also covers the launches made by the
-    // two worker threads): corun_MONO / corun_ATOMS / corun_GROW, or warmup_* for the warm-up repetitions.
-    // Inside it every worker thread pushes its own range, e.g. A_conv_1x1_ATOMS.
+    // two worker threads): corun_SERIAL / corun_P_STREAMS / corun_GC / corun_GC_ATOM / corun_GC_ATOM_GROW, or
+    // warmup_* for the warm-up repetitions.  Inside it every worker thread pushes its own range, e.g. A_conv_1x1_GC_ATOM.
     const std::string range = std::string(measured ? "corun_" : "warmup_") + MODE_NAME[mode];
     const nvtxRangeId_t corun = nvtxRangeStartA(range.c_str());
 
@@ -311,6 +298,7 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
     std::atomic<bool> finished[2];             // set by a thread when all its atoms have completed
     finished[0] = false; finished[1] = false;
     std::exception_ptr err[2];
+    std::atomic<bool> a_submitted{false};      // SERIAL: B is queued only after A, so the stream runs A then B
 
     auto worker = [&](int x) {
         Task<S>* t = ts[x];
@@ -319,13 +307,15 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
         try {
             ready.fetch_add(1);
             while (!go.load(std::memory_order_acquire)) {}
+            if (mode == SERIAL && x == 1) while (!a_submitted.load(std::memory_order_acquire)) {}
             cuda_ok(cudaEventRecord(t->start, t->st), "record start");
             while (t->cursor < t->B || t->retired < t->issued) {
-                while (t->retired < t->issued && done(t->ev[t->retired % inflight])) ++t->retired;
+				cuda_ok(cudaEventSynchronize(t->ev[t->retired % inflight]), "cudaEventSynchronize");
+                while (t->retired < t->issued) ++t->retired;
 
                 // The partner is done: its SMs are free.  Stop submitting, wait until none of our atoms is in
                 // flight on the old partition, then move the rest of the kernel to the whole GPU.
-                bool grow_now = mode == GROW && t->grow_ok && !t->grown && t->cursor < t->B &&
+                bool grow_now = mode == GC_ATOM_GROW && t->grow_ok && !t->grown && t->cursor < t->B &&
                                 finished[1 - x].load(std::memory_order_acquire);
                 if (grow_now && t->retired == t->issued) {
                     t->st = t->full; t->grown = true; grow_now = false;
@@ -348,10 +338,12 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
                     ++t->issued;
                     if (t->grown) ++t->grown_atoms;
                 }
+                if (x == 0 && t->cursor >= t->B) a_submitted.store(true, std::memory_order_release);
             }
             finished[x].store(true, std::memory_order_release);
         } catch (...) {
             err[x] = std::current_exception();
+            if (x == 0) a_submitted.store(true, std::memory_order_release);   // never leave B spinning
             finished[x].store(true, std::memory_order_release);
         }
         nvtxRangePop();
@@ -385,8 +377,10 @@ static int cmd_pairs(Partitions& P) {
     for (auto& row : events) for (auto& e : row) cuda_ok(cudaEventCreate(&e), "cudaEventCreate ring");
 	cudaEvent_t starts[2];
 	for (auto& e : starts) cuda_ok(cudaEventCreate(&e), "cudaEventCreate start");
+    cudaStream_t plain[2];   // ordinary streams of the primary context: SERIAL uses plain[0], P_STREAMS both
+    for (auto& s : plain) cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "cudaStreamCreate plain");
 
-    printf("kernel_a,kernel_b,sms_a,sms_b,atoms_a,atoms_b,mono_ms,atomized_ms,finish_a_ms,finish_b_ms,overhead_pct,grown_ms,grown_a_ms,grown_b_ms,grown_atoms,grow_gain_pct,grown_vs_mono_pct\n");
+    printf("kernel_a,kernel_b,sms_a,sms_b,atoms_a,atoms_b,serial_ms,p_streams_ms,gc_ms,gc_atom_ms,finish_a_ms,finish_b_ms,overhead_pct,gc_atom_grow_ms,grown_a_ms,grown_b_ms,grown_atoms,grow_gain_pct,grown_vs_gc_pct\n");
     for (size_t i = 0; i < names.size(); ++i) {
         for (size_t j = i + 1; j < names.size(); ++j) {
             fprintf(stderr, "pair %s + %s\n", names[i].c_str(), names[j].c_str());
@@ -409,6 +403,7 @@ static int cmd_pairs(Partitions& P) {
 			    t.name = nm[x]; t.k = K[nm[x]].get(); t.sms = 2 * count[x]; t.occ = OCC.at(t.name);
 			    t.st = t.st0 = P.stream(first[x], count[x]);
 			    t.full = P.stream(0, P.n_atoms);               // whole GPU: where a kernel goes once its partner is done
+			    t.plain = plain[x];
 			    std::copy(events[x], events[x] + 8, t.ev);
 				t.start = starts[x];
 				t.lat_full_ms = latency_ms(t.name, TOTAL_SMS);
@@ -418,35 +413,130 @@ static int cmd_pairs(Partitions& P) {
 				t.grow_ok = true;
 				// load the kernel and its prelude into the whole-GPU context now, not inside a timed run
 				t.k->launch(t.full); S::launch_atom(*t.k, t.full, 0, 1);
+				t.k->launch(t.plain);                          // and into the primary context (SERIAL / P_STREAMS)
 				cuda_ok(cudaDeviceSynchronize(), "warm up the whole-GPU stream");
 			}
-			// acc: mono, atomized, atomized finish a / b, grown, grown finish a / b
-			double acc[7] = {0}, cur[7];
+			// acc: serial, p_streams, gc, gc_atom, gc_atom finish a / b, gc_atom_grow, gc_atom_grow finish a / b
+			double acc[9] = {0}, cur[9];
 			int grown_atoms = 0;
 			const std::string pair_range = "pair_" + a.name + "+" + b.name;
 			nvtxRangePushA(pair_range.c_str());
 			for (int r = 0; r < warmup + reps; ++r) {   // the warm-up also loads the kernels into the new contexts
 			    const bool measured = r >= warmup;
-			    cur[0] = run_pair(a, b, inflight, MONO, measured);	// pair makespan without atomization for comparison
-			    cur[1] = run_pair(a, b, inflight, ATOMS, measured);	// atomized, every kernel stays on its partition
-			    cur[2] = a.finish; cur[3] = b.finish;
-			    cur[4] = run_pair(a, b, inflight, GROW, measured);	// atomized, the survivor takes the freed SMs
-			    cur[5] = a.finish; cur[6] = b.finish;
+			    cur[0] = run_pair(a, b, inflight, SERIAL, measured);		// one stream, A then B, whole GPU
+			    cur[1] = run_pair(a, b, inflight, P_STREAMS, measured);	// two streams, whole GPU, no partitioning
+			    cur[2] = run_pair(a, b, inflight, GC, measured);		// one piece each on its GC partition
+			    cur[3] = run_pair(a, b, inflight, GC_ATOM, measured);	// atomized, every kernel stays on its partition
+			    cur[4] = a.finish; cur[5] = b.finish;
+			    cur[6] = run_pair(a, b, inflight, GC_ATOM_GROW, measured);	// atomized, the survivor takes the freed SMs
+			    cur[7] = a.finish; cur[8] = b.finish;
 			    grown_atoms = a.grown_atoms + b.grown_atoms;
 			    if (r < warmup) continue;
-			    for (int q = 0; q < 7; ++q)
+			    for (int q = 0; q < 9; ++q)
 			        acc[q] = use_min ? (r == warmup ? cur[q] : std::min(acc[q], cur[q])) : acc[q] + cur[q];
 			}
 			nvtxRangePop();   // pair_<a>+<b>
 			if (!use_min) for (double& v : acc) v /= reps;
-			const double mono = acc[0], atom = acc[1], grown = acc[4];
-			double sweep = std::max(latency_ms(a.name, a.sms), latency_ms(b.name, b.sms));
-			printf("%s,%s,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%d,%.2f,%.2f\n", a.name.c_str(), b.name.c_str(), a.sms, b.sms,
-			       a.n, b.n, mono, atom, acc[2], acc[3], 100.0 * (atom / mono - 1.0),
-			       grown, acc[5], acc[6], grown_atoms, 100.0 * (atom / grown - 1.0), 100.0 * (mono / grown - 1.0));
+			const double serial = acc[0], pstreams = acc[1], gc = acc[2], atom = acc[3], grown = acc[6];
+			printf("%s,%s,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%d,%.2f,%.2f\n", a.name.c_str(), b.name.c_str(), a.sms, b.sms,
+			       a.n, b.n, serial, pstreams, gc, atom, acc[4], acc[5], 100.0 * (atom / gc - 1.0),
+			       grown, acc[7], acc[8], grown_atoms, 100.0 * (atom / grown - 1.0), 100.0 * (gc / grown - 1.0));
 			fflush(stdout);
         }
 	}
+    for (auto& s : plain) cudaStreamDestroy(s);
+    return 0;
+}
+
+// ------------------------------------------------------------------------------- overhead
+// Run one task alone on t.st until all of it has completed: one launch (atomized = false) or its atoms
+// (atomized = true), at most `inflight` of them submitted at a time, the same way a worker of run_pair
+// submits them.  Returns the GPU time in ms from the task's start event to its last completion event.
+template <class S>
+static double run_single(Task<S>& t, int inflight, bool atomized, bool measured) {
+    t.issued = t.retired = 0; t.cursor = 0; t.atomized = atomized; t.chunk = t.chunk0;
+    cuda_ok(cudaDeviceSynchronize(), "sync before run");
+    const std::string range = std::string(measured ? "single_" : "warmup_") + (atomized ? "ATOM_" : "WHOLE_") + t.name;
+    nvtxRangePushA(range.c_str());
+    cuda_ok(cudaEventRecord(t.start, t.st), "record start");
+    while (t.cursor < t.B || t.retired < t.issued) {
+        if (t.retired < t.issued) {                      // wait for the oldest atom, then retire every finished one
+            cuda_ok(cudaEventSynchronize(t.ev[t.retired % inflight]), "cudaEventSynchronize");
+            ++t.retired;
+            while (t.retired < t.issued && done(t.ev[t.retired % inflight])) ++t.retired;
+        }
+        while (t.cursor < t.B && t.issued - t.retired < inflight) {
+            if (atomized) {
+                const uint32_t lo = t.cursor, hi = std::min(t.B, lo + t.chunk);
+                S::launch_atom(*t.k, t.st, lo, hi);
+                t.cursor = hi;
+            } else {
+                t.k->launch(t.st);
+                t.cursor = t.B;
+            }
+            cuda_ok(cudaGetLastError(), "launch");
+            cuda_ok(cudaEventRecord(t.ev[t.issued % inflight], t.st), "cudaEventRecord");
+            ++t.issued;
+        }
+    }
+    nvtxRangePop();
+    return gpu_ms(t.start, t.ev[(t.issued - 1) % inflight]);
+}
+
+// Atomization overhead of every kernel on the whole GPU (48 SMs): the kernel runs once as one launch and
+// once as atoms, both on the same whole-GPU Green Context stream, so the only difference is the atomization.
+// The atoms are cut as in a grown GC_ATOM_GROW run on the whole GPU: about latency(48 SMs) / ATOM_DURATION
+// atoms, each a whole number of waves of 48 * occupancy blocks.
+//   ./atomizer overhead --kernel-set <dir> [--kernels a,b,c] [--metrics metrics.csv] [--reps 1] [--warmup 1]
+//                       [--inflight 1] [--stat avg|min]
+// CSV on stdout: kernel_name,whole_ms,atomization_ms,atoms,overhead_pct
+//   overhead_pct = 100 * (atomization_ms / whole_ms - 1)
+template <class S>
+static int cmd_overhead(Partitions &P) {
+    std::vector<std::string> names = flag("kernels") ? split_csv(arg("kernels")) : S::kernel_names();
+    load_metrics(arg("metrics", "./model_kernel_set_results/metrics.csv"));
+    const int reps = std::max(1, iarg("reps", 1)), warmup = std::max(0, iarg("warmup", 1));
+    const bool use_min = arg("stat", "avg") == "min";
+    const int inflight = std::max(1, std::min(8, iarg("inflight", MAX_INFLIGHT)));
+
+    cudaEvent_t events[8];
+    for (auto& e : events) cuda_ok(cudaEventCreate(&e), "cudaEventCreate ring");
+    cudaEvent_t start;
+    cuda_ok(cudaEventCreate(&start), "cudaEventCreate start");
+    cudaStream_t full = P.stream(0, P.n_atoms);          // whole GPU (all 48 SMs), used by both runs
+
+    printf("kernel_name,whole_ms,atomization_ms,atoms,overhead_pct\n");
+    for (auto& name : names) {
+        fprintf(stderr, "overhead %s\n", name.c_str());
+        auto k = S::make_kernel(name, 0);
+        Task<S> t;
+        t.name = name; t.k = k.get(); t.sms = TOTAL_SMS; t.occ = OCC.at(name);
+        t.st = t.st0 = t.full = full;
+        std::copy(events, events + 8, t.ev);
+        t.start = start;
+        t.lat_full_ms = latency_ms(name, TOTAL_SMS);
+        plan(t, num_atoms(t.lat_full_ms), TOTAL_SMS * t.occ);   // atoms of ~ATOM_DURATION, >= one wave of 48 SMs
+
+        // load the kernel and its prelude into the whole-GPU context now, not inside a timed run
+        t.k->launch(full); S::launch_atom(*t.k, full, 0, 1);
+        cuda_ok(cudaDeviceSynchronize(), "warm up the whole-GPU stream");
+
+        double acc[2] = {0, 0}, cur[2];                  // whole, atomized
+        for (int r = 0; r < warmup + reps; ++r) {
+            const bool measured = r >= warmup;
+            cur[0] = run_single(t, inflight, false, measured);
+            cur[1] = run_single(t, inflight, true, measured);
+            if (!measured) continue;
+            for (int q = 0; q < 2; ++q)
+                acc[q] = use_min ? (r == warmup ? cur[q] : std::min(acc[q], cur[q])) : acc[q] + cur[q];
+        }
+        if (!use_min) for (double& v : acc) v /= reps;
+        printf("%s,%.4f,%.4f,%d,%.2f\n", name.c_str(), acc[0], acc[1], t.n, 100.0 * (acc[1] / acc[0] - 1.0));
+        fflush(stdout);
+        k->release();
+    }
+    for (auto& e : events) cudaEventDestroy(e);
+    cudaEventDestroy(start);
     return 0;
 }
 
@@ -535,7 +625,7 @@ static int cmd_check(Partitions& P) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: atomizer pairs|verify|check [--kernel-set <dir>] [--options]  (see the header of atomizer.cu)\n"); return 1; }
+    if (argc < 2) { printf("usage: atomizer pairs|verify|overhead|check [--kernel-set <dir>] [--options]  (see the header of atomizer.cu)\n"); return 1; }
     for (int i = 2; i < argc; ++i) {
         std::string k = argv[i];
         if (k.rfind("--", 0) != 0) continue;
@@ -545,11 +635,12 @@ int main(int argc, char** argv) {
     }
     std::string cmd = argv[1];
     try {
-        std::string ks;   // pairs and verify need a kernel set; check does not
-        if (cmd == "pairs" || cmd == "verify") ks = kernel_set_name(arg("kernel-set"));
+        std::string ks;   // pairs, verify and overhead need a kernel set; check does not
+        if (cmd == "pairs" || cmd == "verify" || cmd == "overhead") ks = kernel_set_name(arg("kernel-set"));
         Partitions P; P.init();
         if (cmd == "pairs") return ks == InitialSet::NAME ? cmd_pairs<InitialSet>(P) : cmd_pairs<ModelSet>(P);
         if (cmd == "verify") return ks == InitialSet::NAME ? cmd_verify<InitialSet>(P) : cmd_verify<ModelSet>(P);
+        if (cmd == "overhead") return ks == InitialSet::NAME ? cmd_overhead<InitialSet>(P) : cmd_overhead<ModelSet>(P);
         if (cmd == "check") return cmd_check(P);
     } catch (std::exception& e) {
         fprintf(stderr, "error: %s\n", e.what());
