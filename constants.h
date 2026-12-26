@@ -83,11 +83,11 @@ const std::map<kernel_pair, sm_pair> best_sm_split = {
 };
 
 const std::map<kernel_pair, sm_pair> best_sm_split_model = {
-    {{"conv_1x1", "conv_3x3"}, {36, 12}},
-    {{"conv_1x1", "conv_bn_relu_1x1"}, {36, 12}},
-    {{"conv_1x1", "conv_bn_relu_3x3"}, {36, 12}},
-    {{"conv_1x1", "conv_bn_residual_1x1"}, {38, 10}},
-    {{"conv_1x1", "conv_bn_residual_3x3"}, {36, 12}},
+    {{"conv_1x1", "conv_3x3"}, {24, 24}},
+    {{"conv_1x1", "conv_bn_relu_1x1"}, {24, 24}},
+    {{"conv_1x1", "conv_bn_relu_3x3"}, {24, 24}},
+    {{"conv_1x1", "conv_bn_residual_1x1"}, {24, 24}},
+    {{"conv_1x1", "conv_bn_residual_3x3"}, {24, 24}},
     {{"conv_1x1", "gelu"}, {40, 8}},
     {{"conv_1x1", "gemm"}, {36, 12}},
     {{"conv_1x1", "gemm_tc"}, {36, 12}},
@@ -96,9 +96,9 @@ const std::map<kernel_pair, sm_pair> best_sm_split_model = {
     {{"conv_1x1", "softmax"}, {40, 8}},
     {{"conv_1x1", "take"}, {38, 10}},
     {{"conv_3x3", "conv_bn_relu_1x1"}, {36, 12}},
-    {{"conv_3x3", "conv_bn_relu_3x3"}, {36, 12}},
+    {{"conv_3x3", "conv_bn_relu_3x3"}, {24, 24}},
     {{"conv_3x3", "conv_bn_residual_1x1"}, {38, 10}},
-    {{"conv_3x3", "conv_bn_residual_3x3"}, {36, 12}},
+    {{"conv_3x3", "conv_bn_residual_3x3"}, {24, 24}},
     {{"conv_3x3", "gelu"}, {40, 8}},
     {{"conv_3x3", "gemm"}, {36, 12}},
     {{"conv_3x3", "gemm_tc"}, {36, 12}},

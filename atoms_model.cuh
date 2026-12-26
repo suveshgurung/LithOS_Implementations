@@ -18,65 +18,8 @@
 #pragma once
 #include "kernels_model.cuh"   // Kernel structs (buffers, grid), make_kernel()
 
-// kernels_model.cuh left every include guard undone, so these copies are really included.
-namespace ka_conv {
-#include "gen/kernel-set-model-low-to-high/conv.cuh"
-}
-#undef CONV_CUH
-namespace ka_conv_bn_relu {
-#include "gen/kernel-set-model-low-to-high/conv_bn_relu.cuh"
-}
-#undef CONV_BN_RELU_CUH
-namespace ka_conv_bn_residual {
-#include "gen/kernel-set-model-low-to-high/conv_bn_residual.cuh"
-}
-#undef CONV_BN_RESIDUAL_CUH
-namespace ka_max_pool2d {
-#include "gen/kernel-set-model-low-to-high/max_pool2d.cuh"
-}
-#undef MAX_POOL2D_CUH
-namespace ka_mean {
-#include "gen/kernel-set-model-low-to-high/mean.cuh"
-}
-#undef MEAN_CUH
-namespace ka_take {
-#include "gen/kernel-set-model-low-to-high/take.cuh"
-}
-#undef TAKE_CUH
-namespace ka_add {
-#include "gen/kernel-set-model-low-to-high/add.cuh"
-}
-#undef ADD_CUH
-namespace ka_gelu {
-#include "gen/kernel-set-model-low-to-high/gelu.cuh"
-}
-#undef GELU_CUH
-namespace ka_transpose12 {
-#include "gen/kernel-set-model-low-to-high/transpose12.cuh"
-}
-#undef TRANSPOSE12_CUH
-namespace ka_layer_norm {
-#include "gen/kernel-set-model-low-to-high/layer_norm.cuh"   // pulls in gen/kernel-set-model-low-to-high/block_reduce.cuh
-}
-#undef LAYER_NORM_CUH
-#undef BLOCK_REDUCE_CUH
-namespace ka_softmax {
-#include "gen/kernel-set-model-low-to-high/softmax.cuh"      // pulls in gen/kernel-set-model-low-to-high/block_reduce.cuh
-}
-#undef SOFTMAX_CUH
-#undef BLOCK_REDUCE_CUH
-namespace ka_row_any {
-#include "gen/kernel-set-model-low-to-high/row_any.cuh"
-}
-#undef ROW_ANY_CUH
-namespace ka_gemm {
-#include "gen/kernel-set-model-low-to-high/gemm.cuh"
-}
-#undef GEMM_CUH
-namespace ka_gemm_tc {
-#include "gen/kernel-set-model-low-to-high/gemm_tc.cuh"
-}
-#undef GEMM_TC_CUH
+// The device-callable copies (namespaces ka_<kernel>, from gen/kernel-set-model-low-to-high/) are
+// included by kernels_model.cuh, which also uses them for the per-block timing of `rpg sweep`.
 
 // ------------------------------------------------------------------ prelude kernels
 // Same template arguments as the stand-alone launches in kernels_model.cuh.
@@ -178,4 +121,12 @@ inline void launch_atom(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi) {
         atom_gemm_tc<<<g, b, 0, s>>>(p->M, p->N, p->K, p->A, p->B, p->C, l);
     else
         throw std::runtime_error("launch_atom: unknown kernel type");
+}
+
+// Atom [lo, hi) of kernel k through the timed prelude: the same blocks as launch_atom(k, s, lo, hi) (1-D grid
+// of hi - lo blocks, low = lo), and block b of the flattened grid writes its SM cycles to cycles[b], so
+// every atom of a kernel writes its own part of one array of the whole grid (k.block_cycles_buffer()).
+inline void launch_atom_timed(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi, long long* cycles) {
+    if (hi <= lo) return;
+    k.launch_timed_range(s, cycles, dim3(hi - lo), (int)lo);
 }

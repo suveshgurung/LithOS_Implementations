@@ -52,6 +52,17 @@
 // stream; overhead_pct = 100 * (gc_atom_ms / gc_ms - 1); grow_gain_pct = 100 * (gc_atom_ms / gc_atom_grow_ms - 1);
 // grown_vs_gc_pct = 100 * (gc_ms / gc_atom_grow_ms - 1).  Each time is the mean over --reps runs
 // (--stat min: the minimum, less sensitive to other users of the GPU).
+//
+// Per-block time (kernel-set-model-low-to-high only): in every mode the kernels are launched through the
+// timed preludes of kernels_model.cuh (KM_TIMED), i.e. the measured runs themselves are timed, no extra
+// launch.  The first thread of each block writes the block's clock64() cycles to the kernel's array of the
+// WHOLE grid (one entry per block): the one-piece launches (SERIAL, P_STREAMS, GC) with the real
+// (gx, gy, gz) grid, every atom (GC_ATOM, GC_ATOM_GROW) to the entries of its own blocks [lo, hi).  After
+// the run the host averages the array and divides by the GPU clock rate (cudaDevAttrClockRate):
+// <mode>_block_a_ms / <mode>_block_b_ms, mode = serial, p_streams, gc, gc_atom, gc_atom_grow (same --stat
+// over the reps as the makespans), then gc_atom_grow_block_max_a_us / _min_a_us / _max_b_us / _min_b_us: the
+// longest and shortest block of a and b in GC_ATOM_GROW over all measured reps (max of maxima, min of minima).
+// kernel-sets-low-to-high has no timed preludes: launched as before, nan.
 #include <iostream>
 #include <algorithm>
 #include <chrono>
@@ -107,10 +118,7 @@ static std::vector<std::string> split_csv(const std::string& s) {
     while (std::getline(ss, x, ',')) if (!x.empty()) v.push_back(x);
     return v;
 }
-static double now_ms() {
-    static auto t0 = std::chrono::steady_clock::now();
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
+
 static void cuda_ok(cudaError_t e, const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
@@ -165,11 +173,11 @@ static std::map<std::string, int> OCC;                         // kernel -> resi
 static void load_metrics(const std::string& path) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("cannot open " + path + " (run from this folder or pass --metrics)");
-    std::string line; std::getline(in, line);    // kernel,sms,avg_ms,min_ms,max_ms,grid_x,grid_y,grid_z,n_threads,occupancy
+    std::string line; std::getline(in, line);    // kernel,sms,avg_ms,min_ms,max_ms,grid_x,grid_y,grid_z,n_threads,occupancy,block_cycles,block_ms
     while (std::getline(in, line)) {
-        std::stringstream ss(line); std::string f[10];
+        std::stringstream ss(line); std::string f[12];
         for (auto& x : f) std::getline(ss, x, ',');
-        if (f[9].empty()) continue;
+        if (f[11].empty()) continue;
         LAT_MS[{f[0], std::stoi(f[1])}] = std::stod(f[2]);
         OCC[f[0]] = std::stoi(f[9]);
     }
@@ -192,6 +200,10 @@ struct InitialSet {   // ../kernel-sets-low-to-high: atoms.cuh + ../dymanic_pari
     // [lo, hi) counts linearised blocks of the whole grid (atoms.cuh): one unit = one block.
     static unsigned blocks_per_unit(Kernel&) { return 1; }
     static const std::map<kernel_pair, sm_pair>& best_sm_split() { return ::best_sm_split; }
+    // No timed preludes in this set: no per-block times, the launches are the plain ones.
+    static long long* block_cycles(Kernel&) { return nullptr; }
+    static void launch_timed(Kernel& k, cudaStream_t s, long long*) { k.launch(s); }
+    static void launch_atom_timed(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi, long long*) { kset_initial::launch_atom(k, s, lo, hi); }
 };
 struct ModelSet {     // ../kernel-set-model-low-to-high: atoms_model.cuh + kernels_model.cuh
     static constexpr const char* NAME = "kernel-set-model-low-to-high";
@@ -202,6 +214,10 @@ struct ModelSet {     // ../kernel-set-model-low-to-high: atoms_model.cuh + kern
     // [lo, hi) counts blocks of the flattened grid (kernels_model.cuh): one unit = one block.
     static unsigned blocks_per_unit(Kernel& k) { return k.blocks_per_unit(); }
     static const std::map<kernel_pair, sm_pair>& best_sm_split() { return ::best_sm_split_model; }
+    // Per-block times: array of one entry per block of the whole grid, and the timed launches (KM_TIMED).
+    static long long* block_cycles(Kernel& k) { return k.block_cycles_buffer(); }
+    static void launch_timed(Kernel& k, cudaStream_t s, long long* c) { k.launch_timed(s, c); }
+    static void launch_atom_timed(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi, long long* c) { kset_model::launch_atom_timed(k, s, lo, hi, c); }
 };
 // --kernel-set accepts a path or a bare folder name; only its last component is matched.
 static std::string kernel_set_name(std::string dir) {
@@ -233,6 +249,9 @@ template <class S> struct Task {
     cudaEvent_t start;
     int issued = 0, retired = 0, grown_atoms = 0;
     bool atomized = true, grown = false, grow_ok = false; double finish = -1;
+    long long* cycles = nullptr;                                   // per-block cycles, one entry per block of the whole grid (nullptr: not timed)
+    double block_ms = NAN;                                         // mean time per block of the last run_pair
+    double block_max_ms = NAN, block_min_ms = NAN;                 // longest / shortest block of the last run_pair
 };
 // Atom size, in units of [lo, hi), for `units` units cut into about `want` atoms of whole waves (multiples
 // of `wave` units; the last atom takes the remainder).  An atom is never smaller than one wave: when `want`
@@ -272,6 +291,32 @@ static float gpu_ms(cudaEvent_t from, cudaEvent_t to) {
     return ms;
 }
 
+// Mean time per block (ms) of the run that just completed: the task's cycles array (written by the first
+// thread of every block, KM_TIMED) averaged on the host and divided by the GPU clock rate.  nan when the
+// kernel set has no per-block times.  Every block must have written its entry (the array is zeroed before
+// the run): a missing entry means a block was not launched, which is reported as an error.  Also sets
+// t.block_max_ms / t.block_min_ms: the longest and the shortest block of the run.
+template <class S>
+static double mean_block_ms(Task<S>& t) {
+    t.block_max_ms = t.block_min_ms = NAN;
+    if (!t.cycles) return NAN;
+    static int clock_khz = 0;
+    if (!clock_khz) {
+        int dev = 0;
+        cuda_ok(cudaGetDevice(&dev), "cudaGetDevice");
+        cuda_ok(cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, dev), "cudaDeviceGetAttribute(ClockRate)");
+    }
+    std::vector<long long> h(t.B);
+    cuda_ok(cudaMemcpy(h.data(), t.cycles, (size_t)t.B * sizeof(long long), cudaMemcpyDeviceToHost), "copy block cycles");
+    double sum = 0; size_t missing = 0;
+    long long mx = LLONG_MIN, mn = LLONG_MAX;
+    for (long long c : h) { sum += (double)c; missing += c <= 0; mx = std::max(mx, c); mn = std::min(mn, c); }
+    if (missing) throw std::runtime_error(t.name + ": " + std::to_string(missing) + " of " + std::to_string(t.B) + " blocks wrote no time");
+    t.block_max_ms = (double)mx / clock_khz;
+    t.block_min_ms = (double)mn / clock_khz;
+    return sum / t.B / clock_khz;
+}
+
 typedef int Mode;   // one of SERIAL, P_STREAMS, GC, GC_ATOM, GC_ATOM_GROW
 static const char* MODE_NAME[N_MODES] = {"SERIAL", "P_STREAMS", "GC", "GC_ATOM", "GC_ATOM_GROW"};
 
@@ -284,6 +329,8 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
         t->issued = t->retired = t->grown_atoms = 0; t->cursor = 0; t->finish = -1;
         t->atomized = mode == GC_ATOM || mode == GC_ATOM_GROW; t->grown = false; t->chunk = t->chunk0;
         t->st = mode == SERIAL ? a.plain : mode == P_STREAMS ? t->plain : t->st0;   // SERIAL: both on a's stream
+        t->block_ms = t->block_max_ms = t->block_min_ms = NAN;
+        if (t->cycles) cuda_ok(cudaMemset(t->cycles, 0, (size_t)t->B * sizeof(long long)), "zero block cycles");
     }
     cuda_ok(cudaDeviceSynchronize(), "sync before run");
 
@@ -327,10 +374,10 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
                 while (!grow_now && t->cursor < t->B && t->issued - t->retired < inflight) {
                     if (t->atomized) {
                         uint32_t lo = t->cursor, hi = std::min(t->B, lo + t->chunk);
-                        S::launch_atom(*t->k, t->st, lo, hi);
+                        S::launch_atom_timed(*t->k, t->st, lo, hi, t->cycles);   // its blocks write cycles[lo .. hi-1]
                         t->cursor = hi;
                     } else {
-                        t->k->launch(t->st);
+                        S::launch_timed(*t->k, t->st, t->cycles);                // real grid, every block writes its entry
                         t->cursor = t->B;
                     }
                     cuda_ok(cudaGetLastError(), "launch");
@@ -359,6 +406,7 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
 
     Task<S>* first = gpu_ms(a.start, b.start) >= 0 ? &a : &b;
     for (Task<S>* t : ts) t->finish = gpu_ms(first->start, t->ev[(t->issued - 1) % inflight]);
+    for (Task<S>* t : ts) t->block_ms = mean_block_ms(*t);
     return std::max(a.finish, b.finish);
 }
 
@@ -380,7 +428,10 @@ static int cmd_pairs(Partitions& P) {
     cudaStream_t plain[2];   // ordinary streams of the primary context: SERIAL uses plain[0], P_STREAMS both
     for (auto& s : plain) cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "cudaStreamCreate plain");
 
-    printf("kernel_a,kernel_b,sms_a,sms_b,atoms_a,atoms_b,serial_ms,p_streams_ms,gc_ms,gc_atom_ms,finish_a_ms,finish_b_ms,overhead_pct,gc_atom_grow_ms,grown_a_ms,grown_b_ms,grown_atoms,grow_gain_pct,grown_vs_gc_pct\n");
+    printf("kernel_a,kernel_b,sms_a,sms_b,atoms_a,atoms_b,serial_ms,p_streams_ms,gc_ms,gc_atom_ms,finish_a_ms,finish_b_ms,overhead_pct,gc_atom_grow_ms,grown_a_ms,grown_b_ms,grown_atoms,grow_gain_pct,grown_vs_gc_pct,"
+           "serial_block_a_us,serial_block_b_us,p_streams_block_a_us,p_streams_block_b_us,gc_block_a_us,gc_block_b_us,"
+           "gc_atom_block_a_us,gc_atom_block_b_us,gc_atom_grow_block_a_us,gc_atom_grow_block_b_us,"
+           "gc_atom_grow_block_max_a_us,gc_atom_grow_block_min_a_us,gc_atom_grow_block_max_b_us,gc_atom_grow_block_min_b_us\n");
     for (size_t i = 0; i < names.size(); ++i) {
         for (size_t j = i + 1; j < names.size(); ++j) {
             fprintf(stderr, "pair %s + %s\n", names[i].c_str(), names[j].c_str());
@@ -411,36 +462,57 @@ static int cmd_pairs(Partitions& P) {
 				// grow only if the sweep puts the whole GPU clearly below the time on the own partition
 				// t.grow_ok = latency_ms(t.name, TOTAL_SMS) < GROW_MIN_GAIN * latency_ms(t.name, t.sms);
 				t.grow_ok = true;
-				// load the kernel and its prelude into the whole-GPU context now, not inside a timed run
-				t.k->launch(t.full); S::launch_atom(*t.k, t.full, 0, 1);
-				t.k->launch(t.plain);                          // and into the primary context (SERIAL / P_STREAMS)
+				t.cycles = S::block_cycles(*t.k);              // per-block times: one entry per block of the whole grid
+				// load the kernel's timed launches (the ones the runs use) into the whole-GPU context now, not
+				// inside a timed run
+				S::launch_timed(*t.k, t.full, t.cycles); S::launch_atom_timed(*t.k, t.full, 0, 1, t.cycles);
+				S::launch_timed(*t.k, t.plain, t.cycles);       // and into the primary context (SERIAL / P_STREAMS)
 				cuda_ok(cudaDeviceSynchronize(), "warm up the whole-GPU stream");
 			}
-			// acc: serial, p_streams, gc, gc_atom, gc_atom finish a / b, gc_atom_grow, gc_atom_grow finish a / b
-			double acc[9] = {0}, cur[9];
+			// acc: serial, p_streams, gc, gc_atom, gc_atom finish a / b, gc_atom_grow, gc_atom_grow finish a / b,
+			//      then per-block time of a / b in each mode: serial, p_streams, gc, gc_atom, gc_atom_grow
+			const int NQ = 9 + 2 * N_MODES;
+			double acc[NQ] = {0}, cur[NQ];
 			int grown_atoms = 0;
+			// GC_ATOM_GROW: longest / shortest block of a and b over all measured reps (max of the maxima, min of
+			// the minima; not averaged, whatever --stat)
+			double grow_max[2] = {NAN, NAN}, grow_min[2] = {NAN, NAN};
 			const std::string pair_range = "pair_" + a.name + "+" + b.name;
 			nvtxRangePushA(pair_range.c_str());
 			for (int r = 0; r < warmup + reps; ++r) {   // the warm-up also loads the kernels into the new contexts
 			    const bool measured = r >= warmup;
 			    cur[0] = run_pair(a, b, inflight, SERIAL, measured);		// one stream, A then B, whole GPU
+			    cur[9] = a.block_ms; cur[10] = b.block_ms;
 			    cur[1] = run_pair(a, b, inflight, P_STREAMS, measured);	// two streams, whole GPU, no partitioning
+			    cur[11] = a.block_ms; cur[12] = b.block_ms;
 			    cur[2] = run_pair(a, b, inflight, GC, measured);		// one piece each on its GC partition
+			    cur[13] = a.block_ms; cur[14] = b.block_ms;
 			    cur[3] = run_pair(a, b, inflight, GC_ATOM, measured);	// atomized, every kernel stays on its partition
 			    cur[4] = a.finish; cur[5] = b.finish;
+			    cur[15] = a.block_ms; cur[16] = b.block_ms;
 			    cur[6] = run_pair(a, b, inflight, GC_ATOM_GROW, measured);	// atomized, the survivor takes the freed SMs
 			    cur[7] = a.finish; cur[8] = b.finish;
+			    cur[17] = a.block_ms; cur[18] = b.block_ms;
+			    if (measured)
+			        for (int x = 0; x < 2; ++x) {
+			            const Task<S>& t = x == 0 ? a : b;
+			            grow_max[x] = std::isnan(grow_max[x]) ? t.block_max_ms : std::max(grow_max[x], t.block_max_ms);
+			            grow_min[x] = std::isnan(grow_min[x]) ? t.block_min_ms : std::min(grow_min[x], t.block_min_ms);
+			        }
 			    grown_atoms = a.grown_atoms + b.grown_atoms;
 			    if (r < warmup) continue;
-			    for (int q = 0; q < 9; ++q)
+			    for (int q = 0; q < NQ; ++q)
 			        acc[q] = use_min ? (r == warmup ? cur[q] : std::min(acc[q], cur[q])) : acc[q] + cur[q];
 			}
 			nvtxRangePop();   // pair_<a>+<b>
 			if (!use_min) for (double& v : acc) v /= reps;
 			const double serial = acc[0], pstreams = acc[1], gc = acc[2], atom = acc[3], grown = acc[6];
-			printf("%s,%s,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%d,%.2f,%.2f\n", a.name.c_str(), b.name.c_str(), a.sms, b.sms,
+			printf("%s,%s,%d,%d,%d,%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.2f,%.4f,%.4f,%.4f,%d,%.2f,%.2f", a.name.c_str(), b.name.c_str(), a.sms, b.sms,
 			       a.n, b.n, serial, pstreams, gc, atom, acc[4], acc[5], 100.0 * (atom / gc - 1.0),
 			       grown, acc[7], acc[8], grown_atoms, 100.0 * (atom / grown - 1.0), 100.0 * (gc / grown - 1.0));
+			for (int q = 9; q < NQ; ++q) printf(",%.6f", 1000 * acc[q]); // 1000 * to change into us.
+			printf(",%.6f,%.6f,%.6f,%.6f", 1000 * grow_max[0], 1000 * grow_min[0], 1000 * grow_max[1], 1000 * grow_min[1]);   // us
+			printf("\n");
 			fflush(stdout);
         }
 	}

@@ -100,6 +100,145 @@ namespace ks_gemm_tc {
 }
 #undef GEMM_TC_CUH
 
+// Device-callable copies of the same kernels (build.sh generates gen/kernel-set-model-low-to-high/: every
+// __global__ turned into an inlined __device__ function).  The include guards above were undone, so these
+// copies are really included.  Used by the atom preludes (atoms_model.cuh) and by the timed preludes below.
+namespace ka_conv {
+#include "gen/kernel-set-model-low-to-high/conv.cuh"
+}
+#undef CONV_CUH
+namespace ka_conv_bn_relu {
+#include "gen/kernel-set-model-low-to-high/conv_bn_relu.cuh"
+}
+#undef CONV_BN_RELU_CUH
+namespace ka_conv_bn_residual {
+#include "gen/kernel-set-model-low-to-high/conv_bn_residual.cuh"
+}
+#undef CONV_BN_RESIDUAL_CUH
+namespace ka_max_pool2d {
+#include "gen/kernel-set-model-low-to-high/max_pool2d.cuh"
+}
+#undef MAX_POOL2D_CUH
+namespace ka_mean {
+#include "gen/kernel-set-model-low-to-high/mean.cuh"
+}
+#undef MEAN_CUH
+namespace ka_take {
+#include "gen/kernel-set-model-low-to-high/take.cuh"
+}
+#undef TAKE_CUH
+namespace ka_add {
+#include "gen/kernel-set-model-low-to-high/add.cuh"
+}
+#undef ADD_CUH
+namespace ka_gelu {
+#include "gen/kernel-set-model-low-to-high/gelu.cuh"
+}
+#undef GELU_CUH
+namespace ka_transpose12 {
+#include "gen/kernel-set-model-low-to-high/transpose12.cuh"
+}
+#undef TRANSPOSE12_CUH
+namespace ka_layer_norm {
+#include "gen/kernel-set-model-low-to-high/layer_norm.cuh"   // pulls in gen/kernel-set-model-low-to-high/block_reduce.cuh
+}
+#undef LAYER_NORM_CUH
+#undef BLOCK_REDUCE_CUH
+namespace ka_softmax {
+#include "gen/kernel-set-model-low-to-high/softmax.cuh"      // pulls in gen/kernel-set-model-low-to-high/block_reduce.cuh
+}
+#undef SOFTMAX_CUH
+#undef BLOCK_REDUCE_CUH
+namespace ka_row_any {
+#include "gen/kernel-set-model-low-to-high/row_any.cuh"
+}
+#undef ROW_ANY_CUH
+namespace ka_gemm {
+#include "gen/kernel-set-model-low-to-high/gemm.cuh"
+}
+#undef GEMM_CUH
+namespace ka_gemm_tc {
+#include "gen/kernel-set-model-low-to-high/gemm_tc.cuh"
+}
+#undef GEMM_TC_CUH
+
+// ------------------------------------------------------------------ per-block timing (rpg sweep: block_ms)
+// timed_<kernel> is launched with the kernel's real grid, full_grid() = (gx, gy, gz), not the flattened 1-D
+// grid of launch().  The kernel bodies only read blockIdx.x and take lin = blockIdx.x + low as the flattened
+// block index (x fastest, then y, then z), so each block passes the body
+//     lo = low + (blockIdx.y + gridDim.y * blockIdx.z) * gridDim.x,
+// the flattened index of block (0, y, z): lin = blockIdx.x + lo is then the block's own flattened index,
+// and the body's guard lin < lo + gridDim.x holds for every block.  The body is the ka_ copy, with the
+// same template arguments as launch().
+// The first thread of every block records the block's elapsed SM cycles:
+//     t0 = clock64() at the start of the block, body, __syncthreads() (every thread of the block is done;
+//     threads that returned early from the body return from the inlined function only), then
+//     cycles[lin] = clock64() - t0,  lin = flattened index of (blockIdx.x, blockIdx.y, blockIdx.z).
+// clock64() is the per-SM cycle counter; a block never leaves its SM, so the difference is valid.
+__device__ __forceinline__ bool km_first_thread() { return threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0; }
+#define KM_TIMED(BODY)                                                                   \
+    const int lo = low + (int)((blockIdx.y + gridDim.y * blockIdx.z) * gridDim.x);       \
+    long long km_t0 = 0;                                                                 \
+    if (km_first_thread()) km_t0 = clock64();                                            \
+    BODY;                                                                                \
+    __syncthreads();                                                                     \
+    if (km_first_thread()) cycles[blockIdx.x + lo] = clock64() - km_t0;
+
+template <unsigned KS>
+__global__ void timed_conv(long long* cycles, int CIN, int COUT, int H, int W, int stride, int pad, const float* in,
+                           const float* weight, float* out, int low) {
+    KM_TIMED((ka_conv::conv<KS, 32, 64, 16, 4, 4>(CIN, COUT, H, W, stride, pad, in, weight, out, lo)))
+}
+template <unsigned KS>
+__global__ void timed_conv_bn_relu(long long* cycles, int CIN, int COUT, int H, int W, int stride, int pad, const float* in,
+                                   const float* weight, const float* mean, const float* std, const float* gamma,
+                                   const float* beta, float* out, int low) {
+    KM_TIMED((ka_conv_bn_relu::conv_bn_relu<KS, 32, 64, 16, 4, 4>(CIN, COUT, H, W, stride, pad, in, weight, mean, std,
+                                                                  gamma, beta, out, lo)))
+}
+template <unsigned KS>
+__global__ void timed_conv_bn_residual(long long* cycles, int CIN, int COUT, int H, int W, int stride, int pad,
+                                       const float* in, const float* weight, const float* mean, const float* std,
+                                       const float* gamma, const float* beta, const float* residual, float* out, int low) {
+    KM_TIMED((ka_conv_bn_residual::conv_bn_residual<KS, 32, 64, 16, 4, 4>(CIN, COUT, H, W, stride, pad, in, weight, mean,
+                                                                          std, gamma, beta, residual, out, lo)))
+}
+__global__ void timed_max_pool2d(long long* cycles, int NC, int H, int W, int stride, int pad, const float* in, float* out, int low) {
+    KM_TIMED((ka_max_pool2d::max_pool2d<3, 1024>(NC, H, W, stride, pad, in, out, lo)))
+}
+__global__ void timed_mean(long long* cycles, int NC, int HW, const float* in, float* out, int low) {
+    KM_TIMED((ka_mean::mean<8>(NC, HW, in, out, lo)))
+}
+__global__ void timed_take(long long* cycles, int T, int D, const int* ids, const float* table, float* out, int low) {
+    KM_TIMED((ka_take::take<1024>(T, D, ids, table, out, lo)))
+}
+__global__ void timed_add(long long* cycles, int n, const float* a, const float* b, float* out, int low) {
+    KM_TIMED((ka_add::add<1024>(n, a, b, out, lo)))
+}
+__global__ void timed_gelu(long long* cycles, int n, const float* in, float* out, int low) {
+    KM_TIMED((ka_gelu::gelu<1024>(n, in, out, lo)))
+}
+__global__ void timed_transpose12(long long* cycles, int A, int B, int C, int D, const float* in, float* out, int low) {
+    KM_TIMED((ka_transpose12::transpose12<256>(A, B, C, D, in, out, lo)))
+}
+__global__ void timed_layer_norm(long long* cycles, int ROWS, int D, float eps, const float* x, const float* gamma,
+                                 const float* beta, float* out, int low) {
+    KM_TIMED((ka_layer_norm::layer_norm<256>(ROWS, D, eps, x, gamma, beta, out, lo)))
+}
+__global__ void timed_softmax(long long* cycles, int ROWS, int D, const float* x, const signed char* valid, float* out, int low) {
+    KM_TIMED((ka_softmax::softmax<256>(ROWS, D, x, valid, out, lo)))
+}
+__global__ void timed_row_any(long long* cycles, int ROWS, int D, const float* x, signed char* out, int low) {
+    KM_TIMED((ka_row_any::row_any<8>(ROWS, D, x, out, lo)))
+}
+__global__ void timed_gemm(long long* cycles, int M, int N, int K, const float* A, const float* B, float* C, int low) {
+    KM_TIMED((ka_gemm::gemm<128, 128, 8, 8, 8>(M, N, K, A, B, C, lo)))
+}
+__global__ void timed_gemm_tc(long long* cycles, int M, int N, int K, const __half* A, const __half* B, float* C, int low) {
+    KM_TIMED((ka_gemm_tc::gemm_tc<128, 128, 32, 2, 4>(M, N, K, A, B, C, lo)))
+}
+#undef KM_TIMED
+
 // ------------------------------------------------------------------ random inputs
 // Same generator as ../kernel-set-model/driver.cu: value = f(index, seed), uniform in [lo, hi), so the
 // data does not depend on the launch configuration and equals the driver's bit for bit.  As in the
@@ -134,6 +273,13 @@ struct Kernel {
     virtual dim3 full_grid() = 0;              // the logical grid (gx, gy, gz), as in driver.cu
     virtual dim3 block_dim() = 0;
     virtual const void* symbol() = 0;          // the __global__ function (occupancy API)
+    // Launch through the timed prelude (timed_<kernel>): grid g, first flattened block `low`.  Block b of the
+    // flattened grid writes cycles[b] = its SM cycles (array of full_grid().x*y*z entries, block_cycles_buffer()).
+    // g = full_grid(), low = 0: the whole kernel with its real (gx, gy, gz) grid (launch_timed below);
+    // g = (hi - lo), low = lo: the atom [lo, hi) as a 1-D grid (launch_atom_timed in atoms_model.cuh); its
+    // blocks write cycles[lo .. hi-1], so the atoms of one kernel fill one array of the whole grid.
+    virtual void launch_timed_range(cudaStream_t s, long long* cycles, dim3 g, int low) = 0;
+    void launch_timed(cudaStream_t s, long long* cycles) { launch_timed_range(s, cycles, full_grid(), 0); }
     dim3 grid_dim() { dim3 g = full_grid(); return dim3(g.x * g.y * g.z, 1, 1); }  // all blocks, flattened (see above)
     unsigned blocks_per_unit() { return 1; }                                        // a unit of [low, high) is one block
     int block_size() { dim3 b = block_dim(); return (int)(b.x * b.y * b.z); }
@@ -161,7 +307,22 @@ struct Kernel {
         if (cudaMemcpy(p, h.data(), n * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
             throw std::runtime_error("cudaMemcpy failed");
     }
-    void release() { for (void* p : bufs) cudaFree(p); bufs.clear(); fixed_bufs.clear(); }
+    // Device array of one long long per block (number of blocks = full_grid().x * .y * .z), for
+    // launch_timed().  Created on the first call and reused; freed by release().
+    long long* block_cycles = nullptr;
+    long long* block_cycles_buffer() {
+        if (!block_cycles) {
+            const dim3 g = full_grid();
+            const size_t n = (size_t)g.x * g.y * g.z;
+            if (cudaMalloc(&block_cycles, n * sizeof(long long)) != cudaSuccess) throw std::runtime_error("cudaMalloc failed (block cycles)");
+            if (cudaMemset(block_cycles, 0, n * sizeof(long long)) != cudaSuccess) throw std::runtime_error("cudaMemset failed (block cycles)");
+        }
+        return block_cycles;
+    }
+    void release() {
+        for (void* p : bufs) cudaFree(p); bufs.clear(); fixed_bufs.clear();
+        if (block_cycles) { cudaFree(block_cycles); block_cycles = nullptr; }
+    }
 };
 
 static inline unsigned blocks_for(long work, long per_block) { return (unsigned)((work + per_block - 1) / per_block); }
@@ -204,6 +365,19 @@ struct ConvK : Kernel {  // size = batch N (default 295)
             else         ks_conv_bn_residual::conv_bn_residual<3, 32, 64, 16, 4, 4><<<g, b, 0, s>>>(CIN, COUT, H, W, stride, pad, in, w, mean, stdv, gamma, beta, res, out, 0);
         }
     }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override {
+        const dim3 b = block_dim();
+        if (kind == CONV_PLAIN) {
+            if (ks == 1) timed_conv<1><<<g, b, 0, s>>>(c, CIN, COUT, H, W, stride, pad, in, w, out, low);
+            else         timed_conv<3><<<g, b, 0, s>>>(c, CIN, COUT, H, W, stride, pad, in, w, out, low);
+        } else if (kind == CONV_BN_RELU) {
+            if (ks == 1) timed_conv_bn_relu<1><<<g, b, 0, s>>>(c, CIN, COUT, H, W, stride, pad, in, w, mean, stdv, gamma, beta, out, low);
+            else         timed_conv_bn_relu<3><<<g, b, 0, s>>>(c, CIN, COUT, H, W, stride, pad, in, w, mean, stdv, gamma, beta, out, low);
+        } else {
+            if (ks == 1) timed_conv_bn_residual<1><<<g, b, 0, s>>>(c, CIN, COUT, H, W, stride, pad, in, w, mean, stdv, gamma, beta, res, out, low);
+            else         timed_conv_bn_residual<3><<<g, b, 0, s>>>(c, CIN, COUT, H, W, stride, pad, in, w, mean, stdv, gamma, beta, res, out, low);
+        }
+    }
     const void* symbol() override {
         if (kind == CONV_PLAIN)   return ks == 1 ? (const void*)&ks_conv::conv<1, 32, 64, 16, 4, 4> : (const void*)&ks_conv::conv<3, 32, 64, 16, 4, 4>;
         if (kind == CONV_BN_RELU) return ks == 1 ? (const void*)&ks_conv_bn_relu::conv_bn_relu<1, 32, 64, 16, 4, 4> : (const void*)&ks_conv_bn_relu::conv_bn_relu<3, 32, 64, 16, 4, 4>;
@@ -226,6 +400,7 @@ struct PoolK : Kernel {  // resnet50/002: 3x3 max pool, stride 2, pad 1, 112x112
         ks_max_pool2d::max_pool2d<3, 1024><<<g, 1024, 0, s>>>(NC(), H, W, stride, pad, in, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_max_pool2d::max_pool2d<3, 1024>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_max_pool2d<<<g, block_dim(), 0, s>>>(c, NC(), H, W, stride, pad, in, out, low); }
 };
 struct TakeK : Kernel {  // llama2_7b/002: out[t][d] = table[ids[t]][d];  size = tokens T (default 7168)
     int T, D = 4096, V = 32000; int* ids; float *table, *out;
@@ -240,6 +415,7 @@ struct TakeK : Kernel {  // llama2_7b/002: out[t][d] = table[ids[t]][d];  size =
         ks_take::take<1024><<<g, 1024, 0, s>>>(T, D, ids, table, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_take::take<1024>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_take<<<g, block_dim(), 0, s>>>(c, T, D, ids, table, out, low); }
 };
 struct AddK : Kernel {  // gpt2/017: out = a + b;  size = number of floats (default 50*512*768)
     int n; float *a, *b, *out;
@@ -251,6 +427,7 @@ struct AddK : Kernel {  // gpt2/017: out = a + b;  size = number of floats (defa
         ks_add::add<1024><<<g, 1024, 0, s>>>(n, a, b, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_add::add<1024>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_add<<<g, block_dim(), 0, s>>>(c, n, a, b, out, low); }
 };
 struct GeluK : Kernel {  // yolos_tiny/015: exact GELU;  size = number of floats (default 87615*768)
     int n; float *x, *out;
@@ -262,6 +439,7 @@ struct GeluK : Kernel {  // yolos_tiny/015: exact GELU;  size = number of floats
         ks_gelu::gelu<1024><<<g, 1024, 0, s>>>(n, x, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_gelu::gelu<1024>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_gelu<<<g, block_dim(), 0, s>>>(c, n, x, out, low); }
 };
 struct Transpose12K : Kernel {  // llama2_7b/009: [A][B][C][D] -> [A][C][B][D];  size = A (default 14)
     int A, B = 512, C = 32, D = 128; float *in, *out;
@@ -275,6 +453,7 @@ struct Transpose12K : Kernel {  // llama2_7b/009: [A][B][C][D] -> [A][C][B][D]; 
         ks_transpose12::transpose12<256><<<g, 256, 0, s>>>(A, B, C, D, in, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_transpose12::transpose12<256>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_transpose12<<<g, block_dim(), 0, s>>>(c, A, B, C, D, in, out, low); }
 };
 
 // ------------------------------------------------------------------ reductions
@@ -289,6 +468,7 @@ struct MeanK : Kernel {  // efficientnet_b7/023: global average pool, one warp p
         ks_mean::mean<8><<<g, block_dim(), 0, s>>>(NC(), HW, in, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_mean::mean<8>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_mean<<<g, block_dim(), 0, s>>>(c, NC(), HW, in, out, low); }
 };
 struct LayerNormK : Kernel {  // gpt2/004: one block per row, eps 1e-5;  size = ROWS (default 50*512)
     int ROWS, D = 768; float *x, *gamma, *beta, *out;
@@ -303,6 +483,7 @@ struct LayerNormK : Kernel {  // gpt2/004: one block per row, eps 1e-5;  size = 
         ks_layer_norm::layer_norm<256><<<g, 256, 0, s>>>(ROWS, D, 1e-5f, x, gamma, beta, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_layer_norm::layer_norm<256>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_layer_norm<<<g, block_dim(), 0, s>>>(c, ROWS, D, 1e-5f, x, gamma, beta, out, low); }
 };
 struct SoftmaxK : Kernel {  // gpt2/013: one block per row; every row valid;  size = ROWS (default 50*12*512)
     int ROWS, D = 512; float *x, *out; signed char* valid;
@@ -318,6 +499,7 @@ struct SoftmaxK : Kernel {  // gpt2/013: one block per row; every row valid;  si
         ks_softmax::softmax<256><<<g, 256, 0, s>>>(ROWS, D, x, valid, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_softmax::softmax<256>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_softmax<<<g, block_dim(), 0, s>>>(c, ROWS, D, x, valid, out, low); }
 };
 struct RowAnyK : Kernel {  // llama2_7b/012: out[r] = row r has a score != -inf, one warp per row;  size = ROWS (default 14*32*512)
     int ROWS, D = 512; float* x; signed char* out;
@@ -332,6 +514,7 @@ struct RowAnyK : Kernel {  // llama2_7b/012: out[r] = row r has a score != -inf,
         ks_row_any::row_any<8><<<g, block_dim(), 0, s>>>(ROWS, D, x, out, 0);
     }
     const void* symbol() override { return (const void*)&ks_row_any::row_any<8>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_row_any<<<g, block_dim(), 0, s>>>(c, ROWS, D, x, out, low); }
 };
 
 // ------------------------------------------------------------------ GEMMs (gpt2/018, bias left out)
@@ -348,6 +531,7 @@ struct GemmK : Kernel {  // C[MxN] = A[MxK] * B[KxN], FP32 on the CUDA cores;  s
         ks_gemm::gemm<128, 128, 8, 8, 8><<<g, block_dim(), 0, s>>>(M, N, K, A, B, C, 0);
     }
     const void* symbol() override { return (const void*)&ks_gemm::gemm<128, 128, 8, 8, 8>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_gemm<<<g, block_dim(), 0, s>>>(c, M, N, K, A, B, C, low); }
 };
 struct GemmTcK : Kernel {  // same on the tensor cores: A, B FP16, C FP32;  size = M
     int M, N = 3072, K = 768; __half *A, *B; float* C;
@@ -362,6 +546,7 @@ struct GemmTcK : Kernel {  // same on the tensor cores: A, B FP16, C FP32;  size
         ks_gemm_tc::gemm_tc<128, 128, 32, 2, 4><<<g, 256, 0, s>>>(M, N, K, A, B, C, 0);
     }
     const void* symbol() override { return (const void*)&ks_gemm_tc::gemm_tc<128, 128, 32, 2, 4>; }
+    void launch_timed_range(cudaStream_t s, long long* c, dim3 g, int low) override { timed_gemm_tc<<<g, block_dim(), 0, s>>>(c, M, N, K, A, B, C, low); }
 };
 
 // ------------------------------------------------------------------ registry
