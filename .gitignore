@@ -4,3 +4,5 @@ results/
 model_kernel_set_results/
 *.csv
 backups/
+commands.txt
+atomizer_checks

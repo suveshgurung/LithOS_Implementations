@@ -2,7 +2,10 @@
 # Build ./atomizer.  Both kernel sets are compiled into the one binary; pick one at run time:
 #   ./atomizer pairs  --kernel-set ../kernel-sets-low-to-high      --metrics initial_kernel_set_results/metrics.csv
 #   ./atomizer pairs  --kernel-set ../kernel-set-model-low-to-high --metrics model_kernel_set_results/metrics.csv
-#   ./atomizer verify --kernel-set ../kernel-set-model-low-to-high
+# The correctness checks are a separate binary, built only when atomizer_checks.cu is present (it is git-ignored):
+#   ./atomizer_checks verify   --kernel-set ../kernel-set-model-low-to-high
+#   ./atomizer_checks overhead --kernel-set ../kernel-set-model-low-to-high
+#   ./atomizer_checks check
 #
 # Run inside the CUDA environment, e.g.  conda activate kernel_coscheduling
 # Override the GPU architecture with      ARCH=sm_89 ./build.sh          (default: native)
@@ -68,3 +71,7 @@ mkdir -p gen/include && ln -sfn "$NVTX_DIR" gen/include/nvtx3
 
 nvcc -O3 -std=c++17 -arch="${ARCH:-native}" -lineinfo -Igen/include atomizer.cu -o atomizer -lcuda
 echo "built ./atomizer"
+if [[ -f atomizer_checks.cu ]]; then
+    nvcc -O3 -std=c++17 -arch="${ARCH:-native}" -lineinfo -Igen/include atomizer_checks.cu -o atomizer_checks -lcuda
+    echo "built ./atomizer_checks"
+fi
