@@ -29,38 +29,41 @@ static bool done(cudaEvent_t e) {
 }
 
 // ------------------------------------------------------------------------------- overhead
-// Run one task alone on t.st until all of it has completed: one launch (atomized = false) or its atoms
-// (atomized = true), at most `inflight` of them submitted at a time, the same way a worker of run_pair
-// submits them.  Returns the GPU time in ms from the task's start event to its last completion event.
+// Run one task alone on stream st until all of it has completed: one launch (atomized = false) or its atoms
+// (atomized = true), plain launches (launch_atom, no atom signal), at most `inflight` of them submitted at a
+// time, each followed by a completion event of the ring ev[0 .. inflight-1].  This check keeps its own stream
+// and event ring: run_pair's launch-ahead (atom signals, two streams per partition) is not used here.
+// Returns the GPU time in ms from the task's start event to its last completion event.
 template <class S>
-static double run_single(Task<S>& t, int inflight, bool atomized, bool measured) {
-    t.issued = t.retired = 0; t.cursor = 0; t.atomized = atomized; t.chunk = t.chunk0;
+static double run_single(Task<S>& t, cudaStream_t st, cudaEvent_t* ev, int inflight, bool atomized, bool measured) {
+    int issued = 0, retired = 0;
+    t.cursor = 0; t.atomized = atomized; t.chunk = t.chunk0;
     cuda_ok(cudaDeviceSynchronize(), "sync before run");
     const std::string range = std::string(measured ? "single_" : "warmup_") + (atomized ? "ATOM_" : "WHOLE_") + t.name;
     nvtxRangePushA(range.c_str());
-    cuda_ok(cudaEventRecord(t.start, t.st), "record start");
-    while (t.cursor < t.B || t.retired < t.issued) {
-        if (t.retired < t.issued) {                      // wait for the oldest atom, then retire every finished one
-            cuda_ok(cudaEventSynchronize(t.ev[t.retired % inflight]), "cudaEventSynchronize");
-            ++t.retired;
-            while (t.retired < t.issued && done(t.ev[t.retired % inflight])) ++t.retired;
+    cuda_ok(cudaEventRecord(t.start, st), "record start");
+    while (t.cursor < t.B || retired < issued) {
+        if (retired < issued) {                      // wait for the oldest atom, then retire every finished one
+            cuda_ok(cudaEventSynchronize(ev[retired % inflight]), "cudaEventSynchronize");
+            ++retired;
+            while (retired < issued && done(ev[retired % inflight])) ++retired;
         }
-        while (t.cursor < t.B && t.issued - t.retired < inflight) {
+        while (t.cursor < t.B && issued - retired < inflight) {
             if (atomized) {
                 const uint32_t lo = t.cursor, hi = std::min(t.B, lo + t.chunk);
-                launch_atom<S>(*t.k, t.st, lo, hi);
+                launch_atom<S>(*t.k, st, lo, hi);
                 t.cursor = hi;
             } else {
-                t.k->launch(t.st);
+                t.k->launch(st);
                 t.cursor = t.B;
             }
             cuda_ok(cudaGetLastError(), "launch");
-            cuda_ok(cudaEventRecord(t.ev[t.issued % inflight], t.st), "cudaEventRecord");
-            ++t.issued;
+            cuda_ok(cudaEventRecord(ev[issued % inflight], st), "cudaEventRecord");
+            ++issued;
         }
     }
     nvtxRangePop();
-    return gpu_ms(t.start, t.ev[(t.issued - 1) % inflight]);
+    return gpu_ms(t.start, ev[(issued - 1) % inflight]);
 }
 
 // Atomization overhead of every kernel on the whole GPU (48 SMs): the kernel runs once as one launch and
@@ -77,7 +80,7 @@ static int cmd_overhead(Partitions &P) {
     load_metrics(arg("metrics", "./model_kernel_set_results/metrics.csv"));
     const int reps = std::max(1, iarg("reps", 1)), warmup = std::max(0, iarg("warmup", 1));
     const bool use_min = arg("stat", "avg") == "min";
-    const int inflight = std::max(1, std::min(8, iarg("inflight", MAX_INFLIGHT)));
+    const int inflight = std::max(1, std::min(8, iarg("inflight", 1)));   // MAX_INFLIGHT is gone from constants.h
 
     cudaEvent_t events[8];
     for (auto& e : events) cuda_ok(cudaEventCreate(&e), "cudaEventCreate ring");
@@ -91,8 +94,6 @@ static int cmd_overhead(Partitions &P) {
         auto k = S::make_kernel(name, 0);
         Task<S> t;
         t.name = name; t.k = k.get(); t.sms = TOTAL_SMS; t.occ = OCC.at(name);
-        t.st = t.st0 = t.full = full;
-        std::copy(events, events + 8, t.ev);
         t.start = start;
         t.lat_full_ms = latency_ms(name, TOTAL_SMS);
         plan(t, num_atoms(t.lat_full_ms), TOTAL_SMS * t.occ);   // atoms of ~ATOM_DURATION, >= one wave of 48 SMs
@@ -104,8 +105,8 @@ static int cmd_overhead(Partitions &P) {
         double acc[2] = {0, 0}, cur[2];                  // whole, atomized
         for (int r = 0; r < warmup + reps; ++r) {
             const bool measured = r >= warmup;
-            cur[0] = run_single(t, inflight, false, measured);
-            cur[1] = run_single(t, inflight, true, measured);
+            cur[0] = run_single(t, full, events, inflight, false, measured);
+            cur[1] = run_single(t, full, events, inflight, true, measured);
             if (!measured) continue;
             for (int q = 0; q < 2; ++q)
                 acc[q] = use_min ? (r == warmup ? cur[q] : std::min(acc[q], cur[q])) : acc[q] + cur[q];
@@ -165,7 +166,7 @@ static int cmd_verify(Partitions& P) {
     int bad = 0;
     for (auto& name : names) {
         auto k = S::make_kernel(name, 0);
-        Task<S> t; t.name = name; t.k = k.get(); t.st = st;
+        Task<S> t; t.name = name; t.k = k.get();
         // plan(t, 7, 1);                                         // 7 atoms; the last one is shorter
 		plan(t, INT_MAX, 1);                                     // smallest atoms: one unit each
         unsigned long long h[2];

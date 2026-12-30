@@ -2,7 +2,10 @@
 // experiment "run a pair of atomized kernels on complementary SM partitions".
 //
 //   ./atomizer pairs  --kernel-set <dir> [--kernels a,b,c] [--metrics metrics.csv] [--reps 3] [--warmup 1]
-//                     [--inflight 1] [--stat avg|min]
+//                     [--stat avg|min]
+//
+// The correctness checks (verify, overhead, check) live in atomizer_checks.cu, which #includes this file
+// with ATOMIZER_NO_MAIN defined and builds ./atomizer_checks (see build.sh).
 //
 // --kernel-set selects the kernel set; a path or a folder name, only its last component is used:
 //   kernel-sets-low-to-high        atoms.cuh       + ../dymanic_paritioning_GC/kernels.cuh, best_sm_split
@@ -13,9 +16,27 @@
 // pairs: for every pair of kernels (A, B) and every split s = 2, 4, ..., 46, A runs on s SMs and B
 // on 48 - s SMs (two disjoint Green Contexts, so A goes 2 -> 46 while B goes 46 -> 2; both orders
 // of a pair are covered by the sweep).  Each kernel is cut into atoms (atoms.cuh) and the atoms of
-// a kernel are submitted one after the other to its partition's stream, at most --inflight at a
-// time, by one host thread that polls the completion events.  A CSV row per (pair, split) goes to
-// stdout; progress goes to stderr.
+// a kernel are submitted one after the other to its partition's stream by one host thread (launch-ahead,
+// below).  A CSV row per (pair, split) goes to stdout; progress goes to stderr.
+//
+// Launch-ahead (hides the CPU cost of launching an atom and the idle tail of an atom):
+//  * Atom signal (atom_signal.cuh).  Every atom has a counter in device memory and two bool flags in host
+//    memory (cudaMallocManaged, advised to live on the host: cudaMemAdviseSetPreferredLocation =
+//    cudaMemLocationTypeHost, plus SetAccessedBy for the GPU so it keeps the pages mapped).  The first thread of
+//    every block adds 1 to the counter when its block has completed (a device atomic in L2, no PCIe traffic);
+//    the block that makes the count reach LAUNCH_NEXT_FRACTION (constants.h) of the atom's blocks sets the
+//    "threshold" flag, the one that makes it reach all of them sets the "complete" flag.  Two PCIe writes per
+//    atom, whatever its number of blocks (a host flag per block made the many-block kernels 2x slower).
+//  * The host thread of a kernel polls the threshold flag of the atom it submitted last, and submits the next
+//    atom as soon as it is set.  No events are polled.
+//  * Two streams per partition (both on the partition's Green Context): atom i goes to stream i % 2.  The next
+//    atom is therefore not queued behind the running one: its blocks take the SMs that the running atom frees
+//    while it drains its last wave, instead of waiting for the whole atom to end.  (The block scheduler hands
+//    out the blocks of the earlier grid first, so the running atom is not slowed down.)  Atom i + 2 goes to the
+//    stream of atom i, behind it.  The atoms of a kernel are independent blocks of one grid, so they may overlap.
+//  * A kernel is finished when the complete flags of all its atoms are set.  CUDA events are used only to time
+//    the runs: one start and one stop per stream of a kernel (the makespan is up to the later stop).  The
+//    un-atomized runs (one launch) wait with cudaStreamSynchronize.
 //
 // Number of atoms (no latency predictor yet): the latency of the kernel on its partition is read
 // from metrics.csv (the sweep) and divided by ATOM_DURATION (constants.h).  An atom is made of
@@ -25,9 +46,9 @@
 // bounds the number of atoms of the few-block kernels, and of every kernel on a large partition.
 //
 // Growth: when one kernel of the pair has completed all its atoms, its SMs (and any SMs the split left
-// unused) are free.  The other kernel then takes the whole GPU for its REMAINING atoms: at its next atom
-// boundary, once nothing of it is in flight on the old partition (so the old and the new context never run
-// at the same time), it switches to a pre-created whole-GPU stream and re-cuts the blocks it has not
+// unused) are free.  The other kernel then takes the whole GPU for its REMAINING atoms: it submits nothing
+// more on its old partition and, once every atom it has submitted there has completed (complete flags; so the
+// old and the new context never run at the same time), it switches to the pre-created whole-GPU streams and re-cuts the blocks it has not
 // launched yet into atoms of whole waves of 48 SMs.  An atom that is already running cannot grow, so a
 // kernel gains only at atom boundaries.  It grows only if metrics.csv says the whole GPU is clearly faster
 // than its own partition (GROW_MIN_GAIN in constants.h); a bandwidth-bound kernel past its knee does not.
@@ -65,6 +86,7 @@
 #include <cmath>
 #include <climits>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -85,10 +107,12 @@
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
+#include "atom_signal.cuh"     // AtomSignal (one type for both kernel sets, so included here, outside their namespaces)
 // Both kernel sets define Kernel, make_kernel(), kernel_names() and launch_atom(), so each one lives
 // in its own namespace; InitialSet / ModelSet below pick one at run time (--kernel-set).
 namespace kset_initial {
 #include "atoms.cuh"
+#include "atoms_flag.cuh"      // the same preludes with a per-block completion flag (atoms.cuh is unchanged)
 }
 namespace kset_model {
 #include "atoms_model.cuh"
@@ -128,11 +152,13 @@ static void cuda_ok(cudaError_t e, const char* what) {
 
 // ------------------------------------------------------------------------------- partitions
 // The device is split once into 24 two-SM atoms; a partition is a run of consecutive atoms with its
-// own Green Context and stream, created on first use (~1.2 ms each).  Atom runs [0, k) and
+// own Green Context and two streams on it (launch-ahead alternates the atoms of a kernel between them),
+// created on first use (~1.2 ms each).  Atom runs [0, k) and
 // [k, 24) are disjoint, so A on the first k atoms and B on the rest never share an SM.
 struct Partitions {
     std::vector<CUdevResource> sm;               // the two-SM atoms. Basically the smallest unit of split of the total number of SMs.
-    std::map<std::pair<int, int>, cudaStream_t> streams;
+    struct StreamPair { cudaStream_t s[2]; };
+    std::map<std::pair<int, int>, StreamPair> streams;
     int n_atoms = 0;
     CUdevice dev = 0;
 
@@ -150,16 +176,21 @@ struct Partitions {
         for (auto& r : sm) if (r.sm.smCount != 2) throw std::runtime_error("atom is not 2 SMs");
         n_atoms = (int)nb;
     }
-    cudaStream_t stream(int first, int count) {  // atoms [first, first + count)
+    const StreamPair& pair(int first, int count) {   // the two streams of atoms [first, first + count)
         auto key = std::make_pair(first, count);
         auto it = streams.find(key);
         if (it != streams.end()) return it->second;
-        CUdevResourceDesc desc; CUgreenCtx gc; CUstream s;
+        CUdevResourceDesc desc; CUgreenCtx gc; StreamPair sp;
         CU_CHECK(cuDevResourceGenerateDesc(&desc, &sm[first], (unsigned)count));
         CU_CHECK(cuGreenCtxCreate(&gc, desc, dev, CU_GREEN_CTX_DEFAULT_STREAM));
-        CU_CHECK(cuGreenCtxStreamCreate(&s, gc, CU_STREAM_NON_BLOCKING, 0));
-        return streams[key] = (cudaStream_t)s;
+        for (auto& st : sp.s) {
+            CUstream cs;
+            CU_CHECK(cuGreenCtxStreamCreate(&cs, gc, CU_STREAM_NON_BLOCKING, 0));
+            st = (cudaStream_t)cs;
+        }
+        return streams[key] = sp;
     }
+    cudaStream_t stream(int first, int count) { return pair(first, count).s[0]; }
 };
 
 // ------------------------------------------------------------------------------- sweep latencies
@@ -197,7 +228,8 @@ struct InitialSet {   // ../kernel-sets-low-to-high: atoms.cuh + ../dymanic_pari
     // No timed preludes in this set: no per-block times, the launches are the plain ones.
     static long long* block_cycles(Kernel&) { return nullptr; }
     static void launch_timed(Kernel& k, cudaStream_t s, long long*) { k.launch(s); }
-    static void launch_atom_timed(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi, long long*) { kset_initial::launch_atom(k, s, lo, hi); }
+    // Atoms of the runs: the flagged preludes (atoms_flag.cuh), with the atom signal (atom_signal.cuh).
+    static void launch_atom_timed(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi, long long*, AtomSignal sig) { kset_initial::launch_atom_flagged(k, s, lo, hi, sig); }
 };
 struct ModelSet {     // ../kernel-set-model-low-to-high: atoms_model.cuh + kernels_model.cuh
     static constexpr const char* NAME = "kernel-set-model-low-to-high";
@@ -210,7 +242,8 @@ struct ModelSet {     // ../kernel-set-model-low-to-high: atoms_model.cuh + kern
     // Per-block times: array of one entry per block of the whole grid, and the timed launches (KM_TIMED).
     static long long* block_cycles(Kernel& k) { return k.block_cycles_buffer(); }
     static void launch_timed(Kernel& k, cudaStream_t s, long long* c) { k.launch_timed(s, c); }
-    static void launch_atom_timed(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi, long long* c) { kset_model::launch_atom_timed(k, s, lo, hi, c); }
+    // Atoms of the runs: the timed preludes, with the atom signal (KM_TIMED, atom_signal.cuh).
+    static void launch_atom_timed(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi, long long* c, AtomSignal sig) { kset_model::launch_atom_timed(k, s, lo, hi, c, sig); }
 };
 // --kernel-set accepts a path or a bare folder name; only its last component is matched.
 static std::string kernel_set_name(std::string dir) {
@@ -232,15 +265,18 @@ static int num_atoms(double latency_ms_on_sms, double fraction = 1.0) {
 
 template <class S> struct Task {
     std::string name; typename S::Kernel* k = nullptr; int sms = 0, occ = 1;   // partition size, resident blocks per SM
-    cudaStream_t st = nullptr, st0 = nullptr, full = nullptr;      // stream now / its own partition's / whole GPU
+    cudaStream_t st[2] = {}, own[2] = {}, full[2] = {};            // streams now / its own partition's / whole GPU (atom i: [i % 2])
     cudaStream_t plain = nullptr;                                  // ordinary (non-GC) stream: SERIAL / P_STREAMS
     uint32_t B = 0, chunk = 0, chunk0 = 0, cursor = 0;             // units of [lo, hi); units per atom now / planned; next unit to launch
     uint32_t bpu = 1;                                              // blocks in one unit (S::blocks_per_unit)
     double lat_full_ms = 0;                                        // latency on the whole GPU (metrics.csv), for the re-cut after growing
     int n = 1;                                                     // atoms planned on the own partition
-    cudaEvent_t ev[8];                                             // ring of completion events (>= inflight)
-    cudaEvent_t start;
-    int issued = 0, retired = 0, grown_atoms = 0;
+    cudaEvent_t start = nullptr, stop[2] = {};                     // timing only (start of the run, end of the work of each stream); never waited on
+    int cap = 0;                                                   // atoms the signal arrays hold (>= atoms of any run: B)
+    unsigned* count = nullptr;                                     // per atom: its blocks completed so far (device memory)
+    bool* flags = nullptr;                                         // per atom: [2i] threshold reached, [2i + 1] complete (managed, on the host)
+    uint32_t lo = 0, hi = 0;                                       // atom submitted last [lo, hi)
+    int issued = 0, completed = 0, grown_atoms = 0;                // atoms submitted / known complete (all atoms below it) / on the whole GPU
     bool atomized = true, grown = false, grow_ok = false; double finish = -1;
     long long* cycles = nullptr;                                   // per-block cycles, one entry per block of the whole grid (nullptr: not timed)
     double block_ms = NAN;                                         // mean time per block of the last run_pair
@@ -271,10 +307,49 @@ static void plan(Task<S>& t, int want, int wave) {
     t.n = (int)((t.B + t.chunk - 1) / t.chunk);   // no empty atom
 }
 
+// GPU time between two recorded events (timing only; called after a run, it waits for both events).
 static float gpu_ms(cudaEvent_t from, cudaEvent_t to) {
     float ms;
+    cuda_ok(cudaEventSynchronize(from), "cudaEventSynchronize");
+    cuda_ok(cudaEventSynchronize(to), "cudaEventSynchronize");
     cuda_ok(cudaEventElapsedTime(&ms, from, to), "cudaEventElapsedTime");
     return ms;
+}
+
+// ------------------------------------------------------------------------------- atom signals (atom_signal.cuh)
+// Host flags of the atoms: n bools, false.  cudaMallocManaged, advised to live on the host (preferred location
+// cudaMemLocationTypeHost) and to stay mapped in the GPU's page tables (SetAccessedBy the device), so the store
+// of a block goes straight to host memory and the host polls it there, while kernels run.  That needs
+// concurrent managed access (Linux, Pascal and later).
+static bool* alloc_host_flags(size_t n) {
+    int dev = 0, cma = 0;
+    cuda_ok(cudaGetDevice(&dev), "cudaGetDevice");
+    cuda_ok(cudaDeviceGetAttribute(&cma, cudaDevAttrConcurrentManagedAccess, dev), "cudaDeviceGetAttribute(ConcurrentManagedAccess)");
+    if (!cma) throw std::runtime_error("atom flags: the host cannot read managed memory while kernels run (no concurrent managed access)");
+    bool* p = nullptr;
+    cuda_ok(cudaMallocManaged(&p, n * sizeof(bool), cudaMemAttachGlobal), "cudaMallocManaged (atom flags)");
+    cudaMemLocation host = {}; host.type = cudaMemLocationTypeHost; host.id = 0;
+    cuda_ok(cudaMemAdvise(p, n * sizeof(bool), cudaMemAdviseSetPreferredLocation, host), "cudaMemAdvise(PreferredLocation = host)");
+    cudaMemLocation gpu = {}; gpu.type = cudaMemLocationTypeDevice; gpu.id = dev;
+    cuda_ok(cudaMemAdvise(p, n * sizeof(bool), cudaMemAdviseSetAccessedBy, gpu), "cudaMemAdvise(AccessedBy = device)");
+    std::memset(p, 0, n * sizeof(bool));     // first touch on the host: the pages are host-resident from the start
+    return p;
+}
+// Signal arrays of a task for up to `cap` atoms: a device counter and two host flags per atom.
+struct AtomSignals { int cap = 0; unsigned* count = nullptr; bool* flags = nullptr; };
+static AtomSignals alloc_signals(int cap) {
+    AtomSignals a; a.cap = cap;
+    cuda_ok(cudaMalloc(&a.count, (size_t)cap * sizeof(unsigned)), "cudaMalloc (atom counters)");
+    cuda_ok(cudaMemset(a.count, 0, (size_t)cap * sizeof(unsigned)), "cudaMemset (atom counters)");
+    a.flags = alloc_host_flags(2 * (size_t)cap);
+    return a;
+}
+static void free_signals(AtomSignals& a) { cudaFree(a.count); cudaFree(a.flags); a = AtomSignals(); }
+// Blocks of the atom [lo, hi) that must have completed before the next atom is submitted: at least
+// LAUNCH_NEXT_FRACTION of them (constants.h), at least one, at most all.
+static uint32_t launch_threshold(uint32_t blocks) {
+    const double f = std::min(1.0, std::max(0.0, (double)LAUNCH_NEXT_FRACTION));
+    return std::max<uint32_t>(1, std::min<uint32_t>(blocks, (uint32_t)std::ceil(f * blocks)));
 }
 
 // Mean time per block (ms) of the run that just completed: the task's cycles array (written by the first
@@ -303,21 +378,65 @@ static double mean_block_ms(Task<S>& t) {
     return sum / t.B / clock_khz;
 }
 
+// Use the signal arrays `sig` for task t.
+template <class S>
+static void attach_signals(Task<S>& t, const AtomSignals& sig) { t.cap = sig.cap; t.count = sig.count; t.flags = sig.flags; }
+// Before a run (nothing runs on the GPU): no atom has started.  The arrays of a kernel are shared by all the
+// pairs it is in (and used by the warm-up launches), so all of them are cleared.
+template <class S>
+static void reset_signals(Task<S>& t) {
+    cuda_ok(cudaMemset(t.count, 0, (size_t)t.cap * sizeof(unsigned)), "zero atom counters");
+    std::memset(t.flags, 0, 2 * (size_t)t.cap * sizeof(bool));
+    t.issued = t.completed = t.grown_atoms = 0; t.cursor = t.lo = t.hi = 0;
+}
+template <class S> static bool threshold_reached(const Task<S>& t, int i) { return ((const volatile bool*)t.flags)[2 * i]; }
+template <class S> static bool atom_complete(const Task<S>& t, int i)     { return ((const volatile bool*)t.flags)[2 * i + 1]; }
+// Move t.completed past the atoms whose complete flag is set (they complete about in order).
+template <class S>
+static void retire_atoms(Task<S>& t) { while (t.completed < t.issued && atom_complete(t, t.completed)) ++t.completed; }
+// Timing only: one stop event on each stream of t, recorded after its last work (the makespan of the kernel
+// runs up to the later of the two).
+template <class S>
+static void record_stops(Task<S>& t) {
+    for (int i = 0; i < 2; ++i) cuda_ok(cudaEventRecord(t.stop[i], t.st[i]), "record stop");
+}
+template <class S>
+static double finish_ms(Task<S>& t, cudaEvent_t from) { return std::max(gpu_ms(from, t.stop[0]), gpu_ms(from, t.stop[1])); }
+// Submit the next atom of t, [cursor, cursor + chunk), as atom number `issued`, to stream st[issued % 2], with its
+// signal; it becomes the atom whose threshold flag the host polls.  After the last atom the stop events are
+// recorded (timing only).
+template <class S>
+static void submit_atom(Task<S>& t) {
+    const int i = t.issued;
+    if (i >= t.cap) throw std::runtime_error(t.name + ": more atoms than signal entries");
+    t.lo = t.cursor; t.hi = std::min(t.B, t.lo + t.chunk);
+    AtomSignal sig; sig.count = t.count + i; sig.flags = t.flags + 2 * i; sig.threshold = launch_threshold(t.hi - t.lo);
+    S::launch_atom_timed(*t.k, t.st[i & 1], t.lo, t.hi, t.cycles, sig);   // its blocks write cycles[lo .. hi-1]
+    cuda_ok(cudaGetLastError(), "launch atom");
+    t.cursor = t.hi;
+    ++t.issued;
+    if (t.grown) ++t.grown_atoms;
+    if (t.cursor >= t.B) record_stops(t);
+}
+
 typedef int Mode;   // one of SERIAL, P_STREAMS, GC, GC_ATOM, GC_ATOM_GROW
 static const char* MODE_NAME[N_MODES] = {"SERIAL", "P_STREAMS", "GC", "GC_ATOM", "GC_ATOM_GROW"};
 
 // Run both tasks to completion at the same time, one host thread each; returns the makespan in ms (GPU
-// time from the earlier start event to the later end event).
+// time from the earlier start event to the later stop event).
 template <class S>
-static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool measured) {
+static double run_pair(Task<S>& a, Task<S>& b, Mode mode, bool measured) {
     Task<S>* ts[2] = {&a, &b};
     for (Task<S>* t : ts) {
-        t->issued = t->retired = t->grown_atoms = 0; t->cursor = 0; t->finish = -1;
+        t->finish = -1;
         t->atomized = mode == GC_ATOM || mode == GC_ATOM_GROW; t->grown = false; t->chunk = t->chunk0;
-        t->st = mode == SERIAL ? a.plain : mode == P_STREAMS ? t->plain : t->st0;   // SERIAL: both on a's stream
+        for (int i = 0; i < 2; ++i)                                                // SERIAL: both on a's stream
+            t->st[i] = mode == SERIAL ? a.plain : mode == P_STREAMS ? t->plain : t->own[i];
         t->block_ms = t->block_max_ms = t->block_min_ms = NAN;
         if (t->cycles) cuda_ok(cudaMemset(t->cycles, 0, (size_t)t->B * sizeof(long long)), "zero block cycles");
     }
+    cuda_ok(cudaDeviceSynchronize(), "sync before run");
+    for (Task<S>* t : ts) reset_signals(*t);                              // no atom started yet (nothing runs now)
     cuda_ok(cudaDeviceSynchronize(), "sync before run");
 
     // NVTX: one start/end range for the whole co-run (process-wide, so it also covers the launches made by the
@@ -341,37 +460,39 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
             ready.fetch_add(1);
             while (!go.load(std::memory_order_acquire)) {}
             if (mode == SERIAL && x == 1) while (!a_submitted.load(std::memory_order_acquire)) {}
-            cuda_ok(cudaEventRecord(t->start, t->st), "record start");
-            while (t->cursor < t->B || t->retired < t->issued) {
-				cuda_ok(cudaEventSynchronize(t->ev[t->retired % inflight]), "cudaEventSynchronize");
-                while (t->retired < t->issued) ++t->retired;
-
-                // The partner is done: its SMs are free.  Stop submitting, wait until none of our atoms is in
-                // flight on the old partition, then move the rest of the kernel to the whole GPU.
-                bool grow_now = mode == GC_ATOM_GROW && t->grow_ok && !t->grown && t->cursor < t->B &&
-                                finished[1 - x].load(std::memory_order_acquire);
-                if (grow_now && t->retired == t->issued) {
-                    t->st = t->full; t->grown = true; grow_now = false;
-                    const uint32_t left = t->B - t->cursor;                          // re-cut the units left
-                    t->chunk = cut_chunk(left, num_atoms(t->lat_full_ms, (double)left / t->B),
-                                         wave_units(TOTAL_SMS * t->occ, t->bpu));
-                }
-
-                while (!grow_now && t->cursor < t->B && t->issued - t->retired < inflight) {
-                    if (t->atomized) {
-                        uint32_t lo = t->cursor, hi = std::min(t->B, lo + t->chunk);
-                        S::launch_atom_timed(*t->k, t->st, lo, hi, t->cycles);   // its blocks write cycles[lo .. hi-1]
-                        t->cursor = hi;
-                    } else {
-                        S::launch_timed(*t->k, t->st, t->cycles);                // real grid, every block writes its entry
-                        t->cursor = t->B;
+            cuda_ok(cudaEventRecord(t->start, t->st[0]), "record start");
+            if (!t->atomized) {
+                // One launch: there is nothing to overlap, wait for it on the stream.
+                S::launch_timed(*t->k, t->st[0], t->cycles);                 // real grid, every block writes its entry
+                cuda_ok(cudaGetLastError(), "launch");
+                t->cursor = t->B; t->issued = 1;
+                record_stops(*t);
+                if (x == 0) a_submitted.store(true, std::memory_order_release);
+                cuda_ok(cudaStreamSynchronize(t->st[0]), "cudaStreamSynchronize");
+            } else {
+                // Launch-ahead: once the threshold flag of the atom submitted last is set, submit the next atom on
+                // the other stream, where it takes the SMs the running atom frees.
+                submit_atom(*t);
+                for (;;) {
+                    retire_atoms(*t);
+                    if (t->cursor >= t->B) {
+                        if (t->completed == t->issued) break;   // every atom complete
+                        continue;
                     }
-                    cuda_ok(cudaGetLastError(), "launch");
-                    cuda_ok(cudaEventRecord(t->ev[t->issued % inflight], t->st), "cudaEventRecord");
-                    ++t->issued;
-                    if (t->grown) ++t->grown_atoms;
+                    // The partner is done: its SMs are free.  Submit nothing more on the old partition; once every
+                    // atom submitted there is complete (nothing of ours left there), move the rest of the kernel to
+                    // the two whole-GPU streams.
+                    if (mode == GC_ATOM_GROW && t->grow_ok && !t->grown && finished[1 - x].load(std::memory_order_acquire)) {
+                        if (t->completed < t->issued) continue;
+                        t->st[0] = t->full[0]; t->st[1] = t->full[1]; t->grown = true;
+                        const uint32_t left = t->B - t->cursor;                      // re-cut the units left
+                        t->chunk = cut_chunk(left, num_atoms(t->lat_full_ms, (double)left / t->B),
+                                             wave_units(TOTAL_SMS * t->occ, t->bpu));
+                        submit_atom(*t);
+                    } else if (threshold_reached(*t, t->issued - 1)) {
+                        submit_atom(*t);
+                    }
                 }
-                if (x == 0 && t->cursor >= t->B) a_submitted.store(true, std::memory_order_release);
             }
             finished[x].store(true, std::memory_order_release);
         } catch (...) {
@@ -390,8 +511,11 @@ static double run_pair(Task<S>& a, Task<S>& b, int inflight, Mode mode, bool mea
 
     for (auto& e : err) if (e) std::rethrow_exception(e);
 
+    // Timing only: wait for the stop events (all blocks have completed already; this also makes sure the
+    // kernels have fully retired before the cycles arrays are read).
+    for (Task<S>* t : ts) for (auto& e : t->stop) cuda_ok(cudaEventSynchronize(e), "cudaEventSynchronize stop");
     Task<S>* first = gpu_ms(a.start, b.start) >= 0 ? &a : &b;
-    for (Task<S>* t : ts) t->finish = gpu_ms(first->start, t->ev[(t->issued - 1) % inflight]);
+    for (Task<S>* t : ts) t->finish = finish_ms(*t, first->start);
     for (Task<S>* t : ts) t->block_ms = mean_block_ms(*t);
     return std::max(a.finish, b.finish);
 }
@@ -403,14 +527,17 @@ static int cmd_pairs(Partitions& P) {
     load_metrics(arg("metrics", "./model_kernel_set_results/metrics.csv"));
     const int reps = iarg("reps", 3), warmup = iarg("warmup", 1);
     const bool use_min = arg("stat", "avg") == "min";
-    const int inflight = std::max(1, std::min(8, iarg("inflight", MAX_INFLIGHT)));
 
     std::map<std::string, std::unique_ptr<typename S::Kernel>> K;
-    for (auto& n : names) K[n] = S::make_kernel(n, 0);
-    cudaEvent_t events[2][8];
-    for (auto& row : events) for (auto& e : row) cuda_ok(cudaEventCreate(&e), "cudaEventCreate ring");
-	cudaEvent_t starts[2];
-	for (auto& e : starts) cuda_ok(cudaEventCreate(&e), "cudaEventCreate start");
+    std::map<std::string, AtomSignals> SIG;            // atom signals of each kernel, for up to B atoms (one block each)
+    for (auto& n : names) {
+        K[n] = S::make_kernel(n, 0);
+        const dim3 g = K[n]->grid_dim();
+        SIG[n] = alloc_signals((int)(g.x * g.y * g.z));
+    }
+    cudaEvent_t starts[2], stops[2][2];                // timing only
+    for (auto& e : starts) cuda_ok(cudaEventCreate(&e), "cudaEventCreate start");
+    for (auto& row : stops) for (auto& e : row) cuda_ok(cudaEventCreate(&e), "cudaEventCreate stop");
     cudaStream_t plain[2];   // ordinary streams of the primary context: SERIAL uses plain[0], P_STREAMS both
     for (auto& s : plain) cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "cudaStreamCreate plain");
 
@@ -438,20 +565,20 @@ static int cmd_pairs(Partitions& P) {
 			for (int x = 0; x < 2; ++x) {
 			    Task<S>& t = *ts[x];
 			    t.name = nm[x]; t.k = K[nm[x]].get(); t.sms = 2 * count[x]; t.occ = OCC.at(t.name);
-			    t.st = t.st0 = P.stream(first[x], count[x]);
-			    t.full = P.stream(0, P.n_atoms);               // whole GPU: where a kernel goes once its partner is done
+			    const auto& own = P.pair(first[x], count[x]);
+			    const auto& full = P.pair(0, P.n_atoms);       // whole GPU: where a kernel goes once its partner is done
+			    for (int i = 0; i < 2; ++i) { t.st[i] = t.own[i] = own.s[i]; t.full[i] = full.s[i]; }
 			    t.plain = plain[x];
-			    std::copy(events[x], events[x] + 8, t.ev);
-				t.start = starts[x];
+				t.start = starts[x]; t.stop[0] = stops[x][0]; t.stop[1] = stops[x][1];
+				attach_signals(t, SIG.at(t.name));
 				t.lat_full_ms = latency_ms(t.name, TOTAL_SMS);
 				plan(t, num_atoms(latency_ms(t.name, t.sms)), t.sms * t.occ);   // atoms of ~ATOM_DURATION, >= one wave
-				// grow only if the sweep puts the whole GPU clearly below the time on the own partition
-				// t.grow_ok = latency_ms(t.name, TOTAL_SMS) < GROW_MIN_GAIN * latency_ms(t.name, t.sms);
 				t.grow_ok = true;
 				t.cycles = S::block_cycles(*t.k);              // per-block times: one entry per block of the whole grid
 				// load the kernel's timed launches (the ones the runs use) into the whole-GPU context now, not
 				// inside a timed run
-				S::launch_timed(*t.k, t.full, t.cycles); S::launch_atom_timed(*t.k, t.full, 0, 1, t.cycles);
+				AtomSignal warm; warm.count = t.count; warm.flags = t.flags; warm.threshold = 1;   // cleared before every run
+				S::launch_timed(*t.k, t.full[0], t.cycles); S::launch_atom_timed(*t.k, t.full[0], 0, 1, t.cycles, warm);
 				S::launch_timed(*t.k, t.plain, t.cycles);       // and into the primary context (SERIAL / P_STREAMS)
 				cuda_ok(cudaDeviceSynchronize(), "warm up the whole-GPU stream");
 			}
@@ -467,16 +594,16 @@ static int cmd_pairs(Partitions& P) {
 			nvtxRangePushA(pair_range.c_str());
 			for (int r = 0; r < warmup + reps; ++r) {   // the warm-up also loads the kernels into the new contexts
 			    const bool measured = r >= warmup;
-			    cur[0] = run_pair(a, b, inflight, SERIAL, measured);		// one stream, A then B, whole GPU
+			    cur[0] = run_pair(a, b, SERIAL, measured);		// one stream, A then B, whole GPU
 			    cur[9] = a.block_ms; cur[10] = b.block_ms;
-			    cur[1] = run_pair(a, b, inflight, P_STREAMS, measured);	// two streams, whole GPU, no partitioning
+			    cur[1] = run_pair(a, b, P_STREAMS, measured);	// two streams, whole GPU, no partitioning
 			    cur[11] = a.block_ms; cur[12] = b.block_ms;
-			    cur[2] = run_pair(a, b, inflight, GC, measured);		// one piece each on its GC partition
+			    cur[2] = run_pair(a, b, GC, measured);		// one piece each on its GC partition
 			    cur[13] = a.block_ms; cur[14] = b.block_ms;
-			    cur[3] = run_pair(a, b, inflight, GC_ATOM, measured);	// atomized, every kernel stays on its partition
+			    cur[3] = run_pair(a, b, GC_ATOM, measured);	// atomized, every kernel stays on its partition
 			    cur[4] = a.finish; cur[5] = b.finish;
 			    cur[15] = a.block_ms; cur[16] = b.block_ms;
-			    cur[6] = run_pair(a, b, inflight, GC_ATOM_GROW, measured);	// atomized, the survivor takes the freed SMs
+			    cur[6] = run_pair(a, b, GC_ATOM_GROW, measured);	// atomized, the survivor takes the freed SMs
 			    cur[7] = a.finish; cur[8] = b.finish;
 			    cur[17] = a.block_ms; cur[18] = b.block_ms;
 			    if (measured)
@@ -503,6 +630,9 @@ static int cmd_pairs(Partitions& P) {
         }
 	}
     for (auto& s : plain) cudaStreamDestroy(s);
+    for (auto& e : starts) cudaEventDestroy(e);
+    for (auto& row : stops) for (auto& e : row) cudaEventDestroy(e);
+    for (auto& sg : SIG) free_signals(sg.second);
     return 0;
 }
 

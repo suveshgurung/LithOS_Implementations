@@ -126,7 +126,9 @@ inline void launch_atom(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi) {
 // Atom [lo, hi) of kernel k through the timed prelude: the same blocks as launch_atom(k, s, lo, hi) (1-D grid
 // of hi - lo blocks, low = lo), and block b of the flattened grid writes its SM cycles to cycles[b], so
 // every atom of a kernel writes its own part of one array of the whole grid (k.block_cycles_buffer()).
-inline void launch_atom_timed(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi, long long* cycles) {
+// sig (atom_signal.cuh; cycles may be null): every block of the atom also counts itself in the atom's device
+// counter, and the atom sets its two host flags (threshold reached, complete) for the host (atomizer.cu).
+inline void launch_atom_timed(Kernel& k, cudaStream_t s, uint32_t lo, uint32_t hi, long long* cycles, AtomSignal sig) {
     if (hi <= lo) return;
-    k.launch_timed_range(s, cycles, dim3(hi - lo), (int)lo);
+    k.launch_timed_range(s, cycles, dim3(hi - lo), (int)lo, sig);
 }
