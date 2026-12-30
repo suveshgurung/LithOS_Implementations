@@ -7,7 +7,7 @@
 
 #define ATOM_DURATION 300		// Atom duration in microseconds.
 #define TOTAL_SMS 48			// SMs of the RTX 4000 Ada.
-#define MAX_INFLIGHT 1			// Atoms a task keeps submitted to the GPU at once (--inflight overrides).
+#define LAUNCH_NEXT_FRACTION 0.5	// A task submits its next atom once at least this fraction of the blocks of its last submitted atom have completed (per-block completion flags, atomizer.cu).
 #define GROW_MIN_GAIN 0.9		// A kernel takes the SMs of a finished partner only if metrics.csv puts its time on the whole GPU below this fraction of its time on its own partition.
 
 typedef std::pair<std::string, std::string> kernel_pair;
